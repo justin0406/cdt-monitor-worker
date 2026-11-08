@@ -9,7 +9,7 @@
 - ✅ **流量熔断** — 阈值自定义（默认 95%），超限自动停机（普通/节省停机）或仅告警
 - ✅ **实例保活** — 抢占式实例在工作时段意外关机自动拉起
 - ✅ **定时任务** — 每日定时开关机计划（Asia/Shanghai 时区）
-- ✅ **通知推送** — SMTP 邮件 / Telegram / Webhook，支持测试发送
+- ✅ **通知推送** — SMTP 邮件 / Telegram / Webhook / Bark，支持测试发送
 - ✅ **费用分析** — 余额 + 实例当月账单（BSS API，带 6 小时缓存）
 - ✅ **历史图表** — 近 24 小时曲线 + 近 30 天柱状图（ECharts）
 - ✅ **系统日志** — 动作日志 / 心跳日志双 Tab，自动清理
@@ -40,6 +40,7 @@
    - 构建/部署命令保持默认（`npm run deploy`）
 2. **设置会话密钥**（强烈建议，否则会话密钥会在首次请求时随机生成并存到 D1）
    - 本地执行：`npx wrangler secret put SESSION_SECRET`（随便一段 32 位以上随机串）
+   - 可选：`npx wrangler secret put MASTER_KEY`（填 `openssl rand -hex 32` 的输出）——作为密钥加密落盘的主密钥；不设置则从 SESSION_SECRET 派生。**部署后更换会导致已存密文无法解密，需在面板重填各密钥**
 3. **添加 Cron 触发器**（监控需要，可选但建议）
    - **Settings** → **Triggers** → **Cron Triggers** → `* * * * *`
 4. **初始化表结构**（首次部署后执行一次）
@@ -131,22 +132,52 @@ curl "http://localhost:8787/cdn-cgi/local/scheduled" -X POST      # 手动触发
 
 ## 阿里云权限要求
 
-监控账号的 AccessKey 需要以下权限：
+监控账号的 AccessKey 建议使用 **RAM 子账号 + 自定义最小权限策略**（官方预置系统策略偏宽）：
 
-- `AliyunCDTReadOnlyAccess` — CDT 流量查询
-- `AliyunECSReadOnlyAccess` — 实例状态查询
-- `AliyunECSFullAccess`（自动停机/开机需要）— 实例控制
-- BSS 只读权限（费用分析需要，可选）— 余额/账单查询
+1. 进入 RAM 控制台 → **权限策略** → **创建权限策略** → **脚本编辑**，粘贴（三个占位符替换成你的实际值）：
 
-> ⚠️ 安全建议：使用 RAM 子账号并授予最小权限，不要把主账号 AccessKey 填入。
+   ```json
+   {
+     "Version": "1",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "cdt:ListCdtInternetTraffic",
+         "Resource": "*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": ["ecs:DescribeInstanceStatus", "ecs:StartInstance", "ecs:StopInstance"],
+         "Resource": "acs:ecs:<region>:<主账号UID>:instance/<实例ID>"
+       },
+       {
+         "Effect": "Allow",
+         "Action": ["bssapi:QueryAccountBalance", "bssapi:DescribeInstanceBill", "bssapi:QueryBillOverview"],
+         "Resource": "*"
+       }
+     ]
+   }
+   ```
+
+2. 把策略绑定到 RAM 子账号，用该子账号创建 AccessKey 填入面板。
+
+说明：
+
+- `<主账号UID>`：控制台右上角头像悬浮可见；`instance/` 后的斜杠必须保留
+- 同一子账号管理多台机器时，`Resource` 改为数组列出多个实例 ARN
+- 不需要「费用分析」就删掉 bssapi 那段
+- 懒得精细控制时，可退回系统策略：`AliyunCDTReadOnlyAccess` + `AliyunECSReadOnlyAccess` + `AliyunECSFullAccess`（自动停机/开机需要）
+
+> ⚠️ 安全建议：不要把主账号 AccessKey 填入。启停权限被精确限制到实例 ARN，即使 AK 泄露也无法操作其他资源。
 
 ## 注意事项
 
 - 定时任务按 **Asia/Shanghai** 时区执行（与原版 Docker 一致）
 - 定时开关机有 30 分钟补跑窗口：cron 漏跑一两次也会补上，同一计划点当天只执行一次
-- 通知渠道 SMTP 依赖 Workers 的 Socket API，免费计划可用
+- 通知渠道 SMTP 依赖 Workers 的 Socket API，免费计划可用；Bark 支持自建 Server
 - Telegram 支持自定义 API 代理地址（`proxy_type=custom`）
-- 数据存在 Cloudflare D1（免费 5GB），账号密钥以明文存储于 D1（与原版 SQLite 一致），请勿公开面板地址
+- 敏感密钥（AK Secret、通知凭据、API Key、管理员密码）以 **AES-256-GCM 加密**存于 D1：可选设置 `MASTER_KEY` 作为主密钥（`openssl rand -hex 32`），未设置时从 `SESSION_SECRET` 派生；旧版本存量的明文会在升级后首次运行时自动重加密
+- 数据存在 Cloudflare D1（免费 5GB），请勿公开面板地址
 - 前端拿到的密钥一律是掩码（`********后4位`），留空或保持掩码保存表示"不修改"
 - 面板接口除非显式标注，均需要登录态；写操作只接受 POST
 - 静态资源通过 `static/_headers` 设置长缓存，`index.html` 保持 no-cache，升级后刷新即可生效
