@@ -33,11 +33,11 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS idx_logs_type_created ON logs (type, created_at);
 
 CREATE TABLE IF NOT EXISTS login_attempts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ip TEXT,
-  attempt_time INTEGER
+  bucket TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_login_ip_time ON login_attempts (ip, attempt_time);
+CREATE INDEX IF NOT EXISTS idx_login_attempts_expiry ON login_attempts (expires_at);
 
 CREATE TABLE IF NOT EXISTS traffic_hourly (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

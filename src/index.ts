@@ -9,11 +9,14 @@
 import { Store } from './store';
 import { Monitor } from './monitor';
 import { Notifier } from './notify';
+import { createKeystore, isEncrypted, ENCRYPTED_SETTING_KEYS, type Keystore } from './keystore';
 
 interface Env {
   DB: any;
   ASSETS?: any;
   SESSION_SECRET?: string;
+  /** 密钥加密主密钥（openssl rand -hex 32）；未设置时从 SESSION_SECRET 派生 */
+  MASTER_KEY?: string;
 }
 
 const COOKIE_NAME = 'cdt_admin';
@@ -164,9 +167,12 @@ export default {
 
     const store = new Store(env.DB);
     await store.ensureSchema().catch(() => {});
-    const monitor = new Monitor(store);
+    const sessionSecret = await resolveSecret(env, store);
+    const keys = await createKeystore(env.MASTER_KEY || sessionSecret);
+    await migrateSecretEncryption(store, keys).catch(() => {});
+    const monitor = new Monitor(store, keys);
 
-    const auth = new Auth(await resolveSecret(env, store));
+    const auth = new Auth(sessionSecret);
     const isSecure = url.protocol === 'https:';
 
     try {
@@ -188,7 +194,7 @@ export default {
         }
         const data: any = await request.json();
         try {
-          await saveConfig(store, data, { isSetup: true });
+          await saveConfig(store, data, { isSetup: true }, keys);
           const token = await auth.createSession();
           return json({ success: true }, 200, { 'Set-Cookie': auth.sessionCookie(token, isSecure) });
         } catch (e: any) {
@@ -199,14 +205,14 @@ export default {
       if (action === 'login') {
         if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
         const ip = clientIp(request);
-        const attempts = await store.getRecentFailedAttempts(ip, 900);
+        const attempts = await store.getRecentFailedAttempts(ip);
         if (attempts >= 5) {
           await store.addLog('warning', `登录被锁定: IP ${ip} 尝试次数过多`);
           return json({ success: false, message: '错误次数过多，请 15 分钟后再试。' });
         }
         const { password } = (await request.json().catch(() => ({}))) as any;
         const settings = await store.getAllSettings();
-        const adminPass = settings['admin_password'] || '';
+        const adminPass = await keys.decrypt(settings['admin_password'] || '');
         // 未初始化时不允许任何密码通过（避免空密码直接登录）
         if (adminPass && typeof password === 'string' && (await safeEqual(password, adminPass))) {
           await store.clearLoginAttempts(ip);
@@ -240,13 +246,13 @@ export default {
           return json(await monitor.controlInstance(id, act));
         }
         case 'get_config': {
-          return json(await getConfigForFrontend(store));
+          return json(await getConfigForFrontend(store, keys));
         }
         case 'save_config': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const data = await request.json();
           try {
-            await saveConfig(store, data);
+            await saveConfig(store, data, {}, keys);
             return json({ success: true });
           } catch (e: any) {
             return json({ success: false, message: e?.message || '保存失败' });
@@ -255,21 +261,21 @@ export default {
         case 'regenerate_api_key': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const apiKey = 'cdt_' + randomHex(24);
-          await store.saveSetting('api_key', apiKey);
+          await store.saveSetting('api_key', await keys.encrypt(apiKey));
           await store.addLog('info', 'API Key 已重置');
           return json({ success: true, api_key: apiKey });
         }
         case 'send_test_email': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const { email } = (await request.json()) as any;
-          const settings = await store.getAllSettings();
+          const settings = await keys.decryptSettings(await store.getAllSettings());
           const result = await new Notifier(settings).sendTestEmail(email || '');
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'send_test_telegram': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const { telegram } = (await request.json()) as any;
-          const settings = await store.getAllSettings();
+          const settings = await keys.decryptSettings(await store.getAllSettings());
           // 前端拿到的是掩码 token，测试时若未重填则回落到库中真实配置
           const result = await new Notifier(settings).sendTestTelegram(sanitizeOverride(telegram, ['token', 'proxy_pass']));
           return json({ success: result === true, message: result === true ? '' : result });
@@ -277,8 +283,15 @@ export default {
         case 'send_test_webhook': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const { webhook } = (await request.json()) as any;
-          const settings = await store.getAllSettings();
+          const settings = await keys.decryptSettings(await store.getAllSettings());
           const result = await new Notifier(settings).sendTestWebhook(webhook || {});
+          return json({ success: result === true, message: result === true ? '' : result });
+        }
+        case 'send_test_bark': {
+          if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
+          const { bark } = (await request.json()) as any;
+          const settings = await keys.decryptSettings(await store.getAllSettings());
+          const result = await new Notifier(settings).sendTestBark(sanitizeOverride(bark, ['device_key']));
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'refresh_account': {
@@ -333,24 +346,28 @@ async function handleWidgetApi(request: Request, env: Env): Promise<Response> {
   const store = new Store(env.DB);
   await store.ensureSchema().catch(() => {});
 
-  const apiKey = await store.getSetting('api_key');
-  if (!apiKey) {
+  const apiKeyRaw = await store.getSetting('api_key');
+  if (!apiKeyRaw) {
     return json({ error: 'API Key 未生成，请先在面板「系统配置 → API Key」中生成' }, 403);
   }
+  const keys = await createKeystore(env.MASTER_KEY || (await resolveSecret(env, store)));
+  const apiKey = await keys.decrypt(apiKeyRaw);
   const header = request.headers.get('Authorization') || '';
   const provided = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
   if (!(await safeEqual(provided, apiKey))) {
     return json({ error: 'Unauthorized' }, 401);
   }
 
-  const monitor = new Monitor(store);
+  const monitor = new Monitor(store, keys);
   return json(await monitor.getWidgetStatus());
 }
 
 async function runMonitor(env: Env): Promise<void> {
   const store = new Store(env.DB);
   await store.ensureSchema().catch(() => {});
-  const monitor = new Monitor(store);
+  const keys = await createKeystore(env.MASTER_KEY || (await resolveSecret(env, store)));
+  await migrateSecretEncryption(store, keys).catch(() => {});
+  const monitor = new Monitor(store, keys);
   try {
     const output = await monitor.monitor();
     console.log('[monitor]', output.replace(/\n/g, ' | ').slice(0, 2000));
@@ -381,12 +398,13 @@ async function serveAsset(env: Env, request: Request): Promise<Response | null> 
   return null;
 }
 
-async function getConfigForFrontend(store: Store): Promise<any> {
+async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> {
   const settings = await store.getAllSettings();
   const accounts = await store.getAccounts();
 
-  // 老版本升级上来的实例可能还没有 API Key，打开设置页时按需生成
-  const apiKey = settings['api_key'] || (await store.getOrCreateSetting('api_key', () => 'cdt_' + randomHex(24)));
+  // 老版本升级上来的实例可能还没有 API Key，打开设置页时按需生成（加密落盘，展示前解密）
+  const apiKeyRaw = settings['api_key'] || (await store.getOrCreateSetting('api_key', () => keys.encrypt('cdt_' + randomHex(24))));
+  const apiKey = await keys.decrypt(apiKeyRaw);
 
   const config: any = {
     // 密码永不回传，前端用 has_password 判断是否需要重填
@@ -405,14 +423,19 @@ async function getConfigForFrontend(store: Store): Promise<any> {
       host: settings['notify_host'] || '',
       port: parseInt(settings['notify_port'] || '465', 10),
       username: settings['notify_username'] || '',
-      password: maskSecret(settings['notify_password']),
+      password: maskSecret(await keys.decrypt(settings['notify_password'])),
       secure: settings['notify_secure'] || 'ssl',
       telegram: {
         enabled: settings['notify_tg_enabled'] === '1',
-        token: maskSecret(settings['notify_tg_token']),
+        token: maskSecret(await keys.decrypt(settings['notify_tg_token'])),
         chat_id: settings['notify_tg_chat_id'] || '',
         proxy_type: settings['notify_tg_proxy_type'] || 'none',
         proxy_url: settings['notify_tg_proxy_url'] || '',
+      },
+      bark: {
+        enabled: settings['notify_bark_enabled'] === '1',
+        server: settings['notify_bark_server'] || 'https://api.day.app',
+        device_key: maskSecret(await keys.decrypt(settings['notify_bark_device_key'])),
       },
       webhook: {
         enabled: settings['notify_wh_enabled'] === '1',
@@ -429,7 +452,7 @@ async function getConfigForFrontend(store: Store): Promise<any> {
   for (const row of accounts) {
     config.Accounts.push({
       AccessKeyId: row.access_key_id,
-      AccessKeySecret: maskSecret(row.access_key_secret),
+      AccessKeySecret: maskSecret(await keys.decrypt(row.access_key_secret)),
       regionId: row.region_id,
       instanceId: row.instance_id,
       maxTraffic: row.max_traffic,
@@ -443,6 +466,30 @@ async function getConfigForFrontend(store: Store): Promise<any> {
     });
   }
   return config;
+}
+
+/** 首次部署升级：把存量明文密钥一次性重加密（幂等，isolate 级执行一次；无前缀即视为明文） */
+async function migrateSecretEncryption(store: Store, keys: Keystore): Promise<void> {
+  const g = globalThis as any;
+  if (g.__CDT_ENC_MIGRATED__) return;
+  const settings = await store.getAllSettings();
+  const pairs: [string, string][] = [];
+  for (const k of ENCRYPTED_SETTING_KEYS) {
+    if (settings[k] && !isEncrypted(settings[k])) pairs.push([k, await keys.encrypt(settings[k])]);
+  }
+  if (pairs.length) await store.saveSettings(pairs);
+
+  const accounts = await store.getAccounts();
+  const stmts = [];
+  for (const a of accounts) {
+    if (a.access_key_secret && !isEncrypted(a.access_key_secret)) {
+      stmts.push(
+        store.db.prepare('UPDATE accounts SET access_key_secret=? WHERE id=?').bind(await keys.encrypt(a.access_key_secret), a.id),
+      );
+    }
+  }
+  if (stmts.length) await store.db.batch(stmts);
+  g.__CDT_ENC_MIGRATED__ = true;
 }
 
 /** 测试接口的临时覆盖参数：掩码/空值视为未填写，交给库中配置兜底 */
@@ -462,21 +509,25 @@ function pickSecret(incoming: any): string | null {
   return String(incoming);
 }
 
-async function resolveAccountSecrets(store: Store, incoming: any[]): Promise<any[]> {
+async function resolveAccountSecrets(store: Store, incoming: any[], keys: Keystore): Promise<any[]> {
   const existing = await store.getAccounts();
   const map = new Map<string, string>();
   for (const row of existing) {
     map.set(`${row.access_key_id}|${row.region_id}|${row.instance_id || ''}`, row.access_key_secret);
   }
-  return incoming.map((acc: any) => {
-    const key = `${acc.AccessKeyId}|${acc.regionId}|${acc.instanceId || ''}`;
-    const kept = map.get(key) || '';
-    const secret = pickSecret(acc.AccessKeySecret);
-    return { ...acc, AccessKeySecret: secret === null ? kept : secret };
-  });
+  return Promise.all(
+    incoming.map(async (acc: any) => {
+      const key = `${acc.AccessKeyId}|${acc.regionId}|${acc.instanceId || ''}`;
+      const kept = map.get(key) || '';
+      const secret = pickSecret(acc.AccessKeySecret);
+      // 新填明文 → 加密；掩码/留空 → 保留库中原值（密文原样保留，encrypt 内部会跳过已加密值）
+      const finalSecret = secret === null ? kept : await keys.encrypt(secret);
+      return { ...acc, AccessKeySecret: finalSecret };
+    }),
+  );
 }
 
-async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean } = {}): Promise<void> {
+async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean }, keys: Keystore): Promise<void> {
   const existing = await store.getAllSettings();
   const pairs: [string, string | number][] = [];
 
@@ -484,7 +535,7 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean } =
   const pwd = typeof data.admin_password === 'string' ? data.admin_password.trim() : '';
   if (pwd) {
     if (pwd.length < 4) throw new Error('管理员密码至少 4 位');
-    pairs.push(['admin_password', pwd]);
+    pairs.push(['admin_password', await keys.encrypt(pwd)]);
   } else if (!existing['admin_password'] || opts.isSetup) {
     throw new Error('管理员密码不能为空');
   }
@@ -509,7 +560,7 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean } =
     ['notify_secure', N.secure || 'ssl'],
   );
   const smtpPass = pickSecret(N.password);
-  if (smtpPass !== null) pairs.push(['notify_password', smtpPass]);
+  if (smtpPass !== null) pairs.push(['notify_password', await keys.encrypt(smtpPass)]);
 
   const tg = N.telegram || {};
   pairs.push(
@@ -519,7 +570,7 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean } =
     ['notify_tg_proxy_url', tg.proxy_url || ''],
   );
   const tgToken = pickSecret(tg.token);
-  if (tgToken !== null) pairs.push(['notify_tg_token', tgToken]);
+  if (tgToken !== null) pairs.push(['notify_tg_token', await keys.encrypt(tgToken)]);
 
   const wh = N.webhook || {};
   pairs.push(
@@ -531,13 +582,21 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean } =
     ['notify_wh_body', wh.body || ''],
   );
 
+  const bk = N.bark || {};
+  pairs.push(
+    ['notify_bark_enabled', bk.enabled ? '1' : '0'],
+    ['notify_bark_server', bk.server || 'https://api.day.app'],
+  );
+  const barkKey = pickSecret(bk.device_key);
+  if (barkKey !== null) pairs.push(['notify_bark_device_key', await keys.encrypt(barkKey)]);
+
   await store.saveSettings(pairs);
 
-  // 首次初始化时生成 API Key
+  // 首次初始化时生成 API Key（加密落盘）
   if (!existing['api_key']) {
-    await store.getOrCreateSetting('api_key', () => 'cdt_' + randomHex(24));
+    await store.getOrCreateSetting('api_key', () => keys.encrypt('cdt_' + randomHex(24)));
   }
 
   // 账号同步
-  await store.syncAccounts(await resolveAccountSecrets(store, data.Accounts || []));
+  await store.syncAccounts(await resolveAccountSecrets(store, data.Accounts || [], keys));
 }

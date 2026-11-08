@@ -17,6 +17,9 @@ export interface Db {
 
 const now = () => Math.floor(Date.now() / 1000);
 
+/** 登录失败锁定窗口（秒）：15 分钟 5 次 */
+const LOGIN_WINDOW = 900;
+
 /** 建表语句（与 schema.sql 一致，运行时自动执行） */
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)`,
@@ -45,11 +48,11 @@ const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_logs_type_created ON logs (type, created_at)`,
   `CREATE TABLE IF NOT EXISTS login_attempts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ip TEXT,
-    attempt_time INTEGER
+    bucket TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_login_ip_time ON login_attempts (ip, attempt_time)`,
+  `CREATE INDEX IF NOT EXISTS idx_login_attempts_expiry ON login_attempts (expires_at)`,
   `CREATE TABLE IF NOT EXISTS traffic_hourly (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER,
@@ -82,6 +85,13 @@ export class Store {
   async ensureSchema(): Promise<void> {
     const g = globalThis as any;
     if (g.__CDT_SCHEMA_READY__) return;
+    // 旧版行式 login_attempts (id/ip/attempt_time) → 桶式结构：
+    // 检测到旧列则整体重建（丢失的最多是一个 15 分钟锁定窗口，可接受）
+    const cols = await this.db.prepare('PRAGMA table_info(login_attempts)').all<any>();
+    if (Array.isArray(cols?.results) && cols.results.length > 0 && !cols.results.some((c: any) => c.name === 'bucket')) {
+      await this.db.prepare('DROP INDEX IF EXISTS idx_login_ip_time').run();
+      await this.db.prepare('DROP TABLE login_attempts').run();
+    }
     // 逐条执行（D1 对 DDL 的 batch 支持不保证，逐条最稳）
     for (const sql of SCHEMA_STATEMENTS) {
       await this.db.prepare(sql).run();
@@ -121,13 +131,13 @@ export class Store {
     await this.db.batch(stmts);
   }
 
-  /** 读取设置，不存在则生成并落库（并发安全：INSERT OR IGNORE 后回读） */
-  async getOrCreateSetting(key: string, gen: () => string): Promise<string> {
+  /** 读取设置，不存在则生成并落库（并发安全：INSERT OR IGNORE 后回读；gen 可异步，便于落库前加密） */
+  async getOrCreateSetting(key: string, gen: () => string | Promise<string>): Promise<string> {
     const cur = await this.getSetting(key);
     if (cur) return cur;
     await this.db
       .prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
-      .bind(key, gen())
+      .bind(key, String(await gen()))
       .run();
     return (await this.getSetting(key)) || '';
   }
@@ -278,23 +288,36 @@ export class Store {
       .prepare("DELETE FROM logs WHERE type IN ('info','warning','error') AND created_at < ?")
       .bind(now() - 30 * 86400)
       .run();
+    // 过期的登录失败桶（由 monitor 的 last_prune 每小时游标顺带触发，替代原每日 04:00 清理）
+    await this.db.prepare('DELETE FROM login_attempts WHERE expires_at < ?').bind(now()).run();
   }
 
-  // ============ login attempts ============
+  // ============ login attempts（桶式：每 IP 一行 upsert，窗口过期自动归零，无需单独清理任务） ============
+  /** 记录一次失败尝试：窗口内累加，窗口过期则从 1 重新计数（原子 upsert，并发安全） */
   async recordLoginAttempt(ip: string): Promise<void> {
-    await this.db.prepare('INSERT INTO login_attempts (ip, attempt_time) VALUES (?, ?)').bind(ip, now()).run();
+    const t = now();
+    await this.db
+      .prepare(
+        `INSERT INTO login_attempts (bucket, attempts, expires_at) VALUES (?, 1, ?)
+         ON CONFLICT(bucket) DO UPDATE SET
+           attempts = CASE WHEN login_attempts.expires_at <= ? THEN 1 ELSE login_attempts.attempts + 1 END,
+           expires_at = CASE WHEN login_attempts.expires_at <= ? THEN excluded.expires_at ELSE login_attempts.expires_at END`,
+      )
+      .bind(ip, t + LOGIN_WINDOW, t, t)
+      .run();
   }
 
-  async getRecentFailedAttempts(ip: string, windowSeconds = 900): Promise<number> {
+  async getRecentFailedAttempts(ip: string): Promise<number> {
     const row = await this.db
-      .prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE ip = ? AND attempt_time > ?')
-      .bind(ip, now() - windowSeconds)
-      .first<{ c: number }>();
-    return row ? Number(row.c) : 0;
+      .prepare('SELECT attempts, expires_at FROM login_attempts WHERE bucket = ?')
+      .bind(ip)
+      .first<{ attempts: number; expires_at: number }>();
+    if (!row) return 0;
+    return Number(row.expires_at) <= now() ? 0 : Number(row.attempts);
   }
 
   async clearLoginAttempts(ip: string): Promise<void> {
-    await this.db.prepare('DELETE FROM login_attempts WHERE ip = ?').bind(ip).run();
+    await this.db.prepare('DELETE FROM login_attempts WHERE bucket = ?').bind(ip).run();
   }
 
   // ============ stats ============

@@ -3,6 +3,7 @@
  */
 import type { Account } from './aliyun';
 import { AliyunClient } from './aliyun';
+import type { Keystore } from './keystore';
 import { Store, shanghaiTimeStr, shanghaiHourMinute, shanghaiMonth, shanghaiHM, shanghaiDate, fmtTime } from './store';
 import { Notifier } from './notify';
 
@@ -50,7 +51,7 @@ function isTimeInRange(current: string, start: string, end: string): boolean {
 export class Monitor {
   private client = new AliyunClient();
 
-  constructor(private store: Store) {}
+  constructor(private store: Store, private keys: Keystore) {}
 
   private async logNotificationResult(result: true | string | undefined, key: string) {
     if (result === true) {
@@ -93,7 +94,8 @@ export class Monitor {
 
   /** 每分钟 cron 入口 — 对应原版 monitor() */
   async monitor(): Promise<string> {
-    const settings = await this.store.getAllSettings();
+    // 凭据字段解密（旧明文透传）；其余设置键原样保留
+    const settings = await this.keys.decryptSettings(await this.store.getAllSettings());
     const notifier = new Notifier(settings);
 
     const currentTime = Math.floor(Date.now() / 1000);
@@ -110,11 +112,6 @@ export class Monitor {
       settings['last_prune'] = String(currentTime);
     }
 
-    // 每天 04:00 清理旧登录尝试（对应原版 VACUUM 时机的近似）
-    if (h === '04' && m === '00') {
-      await this.store.db.prepare('DELETE FROM login_attempts WHERE attempt_time < ?').bind(currentTime - 7 * 86400).run();
-    }
-
     const currentUserTime = shanghaiTimeStr();
     const threshold = parseInt(settings['traffic_threshold'] || '95', 10) || 95;
     const shutdownMode = settings['shutdown_mode'] || 'KeepCharging';
@@ -123,7 +120,7 @@ export class Monitor {
     const enableBilling = settings['enable_billing'] === '1';
     const userInterval = parseInt(settings['api_interval'] || '600', 10) || 600;
 
-    const accounts = await this.store.getAccounts();
+    const accounts = await Promise.all((await this.store.getAccounts()).map((a) => this.keys.decryptAccount(a)));
     const logs: string[] = [];
     // 心跳降频基准必须在循环外取一次：原来在循环内取，多账号时 A 记账后 B 会被
     // "5 分钟内不记" 直接吞掉，导致 B 的心跳日志永久缺失。
@@ -439,8 +436,9 @@ export class Monitor {
 
   /** 手动刷新单个账号 — 对应 refreshAccount */
   async refreshAccount(id: number): Promise<boolean | { success: boolean; billing_error: string }> {
-    const target = await this.store.getAccountById(id);
-    if (!target) return false;
+    const raw = await this.store.getAccountById(id);
+    if (!raw) return false;
+    const target = await this.keys.decryptAccount(raw);
 
     const currentTime = Math.floor(Date.now() / 1000);
     const traffic = await this.safeGetTraffic(target);
@@ -492,8 +490,9 @@ export class Monitor {
 
   /** 手动控制实例 — 对应 controlInstance */
   async controlInstance(id: number, action: string): Promise<{ success: boolean; message: string }> {
-    const account = await this.store.getAccountById(id);
-    if (!account) return { success: false, message: '账户配置未找到' };
+    const raw = await this.store.getAccountById(id);
+    if (!raw) return { success: false, message: '账户配置未找到' };
+    const account = await this.keys.decryptAccount(raw);
 
     const currentStatus = account.instance_status || 'Unknown';
     if (['Pending', 'Starting', 'Stopping'].includes(currentStatus)) {
