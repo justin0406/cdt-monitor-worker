@@ -603,6 +603,11 @@
                                 :class="currentNotifyTab === 'webhook' ? 'bg-white text-[#1C1C1E] shadow-sm' : 'text-gray-400 hover:text-gray-600'">
                                 Webhook
                             </button>
+                            <button @click="currentNotifyTab = 'bark'"
+                                class="flex-1 whitespace-nowrap px-3 py-1.5 text-xs font-bold rounded-lg transition-all"
+                                :class="currentNotifyTab === 'bark' ? 'bg-white text-[#1C1C1E] shadow-sm' : 'text-gray-400 hover:text-gray-600'">
+                                Bark
+                            </button>
                         </div>
 
                         <!-- Email Tab -->
@@ -802,6 +807,44 @@
                                 <button @click="sendTestWebhook" :disabled="testingWebhook"
                                     class="w-full border border-gray-300 text-gray-600 py-2 rounded-xl text-xs font-semibold hover:bg-gray-50 transition disabled:opacity-50">
                                     {{ testingWebhook ? '发送中...' : '发送测试消息' }}
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Bark Tab -->
+                        <div v-show="currentNotifyTab === 'bark'" class="space-y-3 animate-fade-in flex-1">
+                            <div class="flex items-center justify-between pb-2 border-b border-gray-100">
+                                <span class="text-xs font-bold text-gray-700 ml-2">启用 Bark 推送</span>
+                                <div class="relative inline-block w-10 mr-2">
+                                    <input type="checkbox" v-model="config.Notification.bark.enabled" id="toggle-bark"
+                                        class="peer sr-only" />
+                                    <label for="toggle-bark"
+                                        class="block overflow-hidden h-5 w-10 rounded-full bg-gray-300 cursor-pointer transition-colors peer-checked:bg-[#1C1C1E]"></label>
+                                    <div
+                                        class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5">
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="space-y-1">
+                                <label class="text-xs font-medium text-gray-500 ml-2">Server</label>
+                                <input v-model="config.Notification.bark.server" placeholder="https://api.day.app"
+                                    class="w-full glass-input rounded-xl px-4 py-2 text-sm">
+                                <p class="text-[10px] text-gray-400 px-2 mt-1 leading-relaxed">
+                                    官方服务器或自建 Bark Server 地址。iOS 安装 Bark App 后，复制其示例推送 URL 中 host 后的 key 即 Device Key。
+                                </p>
+                            </div>
+                            <div class="space-y-1">
+                                <label class="text-xs font-medium text-gray-500 ml-2">Device Key</label>
+                                <input v-model="config.Notification.bark.device_key" type="password"
+                                    autocomplete="new-password"
+                                    :placeholder="config.Notification.bark.device_key ? '已保存，留空或保持掩码表示不修改' : 'Bark App 的 Device Key'"
+                                    class="w-full glass-input rounded-xl px-4 py-2 text-sm">
+                            </div>
+
+                            <div class="pt-4 mt-auto">
+                                <button @click="sendTestBark" :disabled="testingBark"
+                                    class="w-full border border-gray-300 text-gray-600 py-2 rounded-xl text-xs font-semibold hover:bg-gray-50 transition disabled:opacity-50">
+                                    {{ testingBark ? '发送中...' : '发送测试消息' }}
                                 </button>
                             </div>
                         </div>
@@ -1073,6 +1116,7 @@
                 const currentNotifyTab = ref('email');
                 const testingTelegram = ref(false);
                 const testingWebhook = ref(false);
+                const testingBark = ref(false);
 
                 // 图表相关
                 const showChartModal = ref(false);
@@ -1124,7 +1168,8 @@
                     Notification: {
                         email_enabled: true, email: '', host: '', port: 465, secure: 'ssl', username: '', password: '',
                         telegram: { enabled: false, token: '', chat_id: '', proxy_type: 'none', proxy_url: '', proxy_ip: '', proxy_port: '', proxy_user: '', proxy_pass: '' },
-                        webhook: { enabled: false, url: '', method: 'GET', request_type: 'JSON', headers: '', body: '' }
+                        webhook: { enabled: false, url: '', method: 'GET', request_type: 'JSON', headers: '', body: '' },
+                        bark: { enabled: false, server: 'https://api.day.app', device_key: '' }
                     },
                     Accounts: []
                 });
@@ -1506,7 +1551,8 @@
                             data.Notification = {
                                 email_enabled: true, email: '', host: '', port: 465, secure: 'ssl', username: '', password: '',
                                 telegram: { enabled: false, token: '', chat_id: '', proxy_type: 'none', proxy_url: '', proxy_ip: '', proxy_port: '', proxy_user: '', proxy_pass: '' },
-                                webhook: { enabled: false, url: '', method: 'GET' }
+                                webhook: { enabled: false, url: '', method: 'GET' },
+                                bark: { enabled: false, server: 'https://api.day.app', device_key: '' }
                             };
                         } else {
                             if (typeof data.Notification.email_enabled === 'undefined') data.Notification.email_enabled = true;
@@ -1514,10 +1560,11 @@
                             if (!data.Notification.webhook) {
                                 data.Notification.webhook = { enabled: false, url: '', method: 'GET', request_type: 'JSON', headers: '', body: '' };
                             } else {
-                                if (!data.Notification.webhook.request_type) data.Notification.webhook.request_type = 'JSON';
+                                if (typeof data.Notification.webhook.request_type === 'undefined') data.Notification.webhook.request_type = 'JSON';
                                 if (typeof data.Notification.webhook.headers === 'undefined') data.Notification.webhook.headers = '';
                                 if (typeof data.Notification.webhook.body === 'undefined') data.Notification.webhook.body = '';
                             }
+                            if (!data.Notification.bark) data.Notification.bark = { enabled: false, server: 'https://api.day.app', device_key: '' };
                         }
 
                         if (typeof data.enable_billing === 'undefined') data.enable_billing = false;
@@ -1639,6 +1686,16 @@
                     } catch (e) { alert('发送请求失败'); } finally { testingWebhook.value = false; }
                 };
 
+                const sendTestBark = async () => {
+                    if (!config.value || !config.value.Notification.bark || !config.value.Notification.bark.device_key) { alert('请先填写 Device Key，建议保存后再测试'); return; }
+                    testingBark.value = true;
+                    try {
+                        const res = await fetch('?action=send_test_bark', { method: 'POST', body: JSON.stringify({ bark: config.value.Notification.bark }) });
+                        const data = await res.json();
+                        if (data.success) { alert('Bark 测试消息发送成功！'); } else { alert('发送失败: ' + data.message); }
+                    } catch (e) { alert('发送请求失败'); } finally { testingBark.value = false; }
+                };
+
                 const addAccount = () => {
                     if (!config.value.Accounts) config.value.Accounts = [];
                     config.value.Accounts.push({ AccessKeyId: '', AccessKeySecret: '', maxTraffic: 200, regionId: '', instanceId: '', remark: '', siteType: 'china', schedule: { enabled: false, startTime: '', stopTime: '' } });
@@ -1667,7 +1724,7 @@
                     toggleInstance,
                     toggleAdmin, performLogin, saveConfig, sendTestEmail, sendingEmail, addAccount, removeAccount, getInstanceStatusColor, performSetup, refreshSingle, fetchLogs,
                     currentLogTab, clearLogs, logAutoRefresh,
-                    currentNotifyTab, testingTelegram, testingWebhook, sendTestTelegram, sendTestWebhook,
+                    currentNotifyTab, testingTelegram, testingWebhook, sendTestTelegram, sendTestWebhook, testingBark, sendTestBark,
                     copyApiKey, regenerateApiKey
                 };
             }
