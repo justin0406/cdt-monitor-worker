@@ -193,6 +193,28 @@ export async function sendTelegram(text: string, cfg: NotifyConfig, override?: a
   }
 }
 
+// ==================== Bark ====================
+
+export async function sendBark(title: string, text: string, cfg: NotifyConfig, override?: any): Promise<true | string> {
+  const server = String(override?.server || cfg['notify_bark_server'] || 'https://api.day.app').replace(/\/+$/, '');
+  const deviceKey = override?.device_key || cfg['notify_bark_device_key'] || '';
+  if (!deviceKey) return 'Bark Server 或 Device Key 为空';
+
+  try {
+    const resp = await fetch(`${server}/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ device_key: deviceKey, title, body: text }),
+    });
+    if (resp.status !== 200) return `Bark HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
+    const json: any = await resp.json().catch(() => ({}));
+    if (json.code !== undefined && Number(json.code) !== 200) return `Bark 错误: ${json.message || json.code}`;
+    return true;
+  } catch (e: any) {
+    return 'Bark: ' + (e?.message || String(e));
+  }
+}
+
 // ==================== Webhook ====================
 
 export async function sendWebhook(
@@ -368,6 +390,14 @@ export class Notifier {
       else errors.push('WH: ' + res);
     }
 
+    // Bark
+    if ((this.cfg['notify_bark_enabled'] ?? '0') === '1' && this.cfg['notify_bark_device_key']) {
+      attempt++;
+      const res = await sendBark(title, textMsg, this.cfg);
+      if (res === true) success++;
+      else errors.push('Bark: ' + res);
+    }
+
     if (attempt === 0) return true;
     if (success === 0 && errors.length) return errors.join(' | ');
     if (errors.length) return '部分完成: ' + errors.join(' | ');
@@ -430,5 +460,10 @@ export class Notifier {
       { label: '设定阈值', value: `${threshold}%` },
     ];
     return sendWebhook(textMsg, '测试推送', summary, details, 'test_account_id', this.cfg, data);
+  }
+
+  async sendTestBark(data: any): Promise<true | string> {
+    const textMsg = `【CDT Monitor】测试推送\n这是一条来自 Bark 的测试消息。\n发送时间: ${nowText()}`;
+    return sendBark('测试推送', textMsg, this.cfg, data);
   }
 }
