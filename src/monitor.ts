@@ -48,6 +48,22 @@ function isTimeInRange(current: string, start: string, end: string): boolean {
   return current >= start || current < end;
 }
 
+/** 单轮监控的共享上下文（循环外算一次，各账号只读） */
+interface AccountContext {
+  settings: Record<string, string>;
+  notifier: Notifier;
+  currentTime: number;
+  currentUserTime: string;
+  threshold: number;
+  shutdownMode: string;
+  thresholdAction: string;
+  keepAlive: boolean;
+  enableBilling: boolean;
+  userInterval: number;
+  lastHeartbeat: number;
+  minutesNow: number;
+}
+
 export class Monitor {
   private client = new AliyunClient();
 
@@ -94,6 +110,20 @@ export class Monitor {
 
   /** 每分钟 cron 入口 — 对应原版 monitor() */
   async monitor(): Promise<string> {
+    // 互斥：cron 不排队，上一轮超 60s 会与下一轮并发。拿不到锁直接跳过本轮，
+    // 数据由下一轮继续采集（宁可少采一次，也不要重复开关机/重复告警）。
+    if (!(await this.store.acquireMonitorLock())) {
+      console.log('[monitor] 上一轮仍在执行，跳过本轮');
+      return 'skipped: previous run still in progress';
+    }
+    try {
+      return await this.runOnce();
+    } finally {
+      await this.store.releaseMonitorLock().catch(() => {});
+    }
+  }
+
+  private async runOnce(): Promise<string> {
     // 凭据字段解密（旧明文透传）；其余设置键原样保留
     const settings = await this.keys.decryptSettings(await this.store.getAllSettings());
     const notifier = new Notifier(settings);
@@ -121,13 +151,65 @@ export class Monitor {
     const userInterval = parseInt(settings['api_interval'] || '600', 10) || 600;
 
     const accounts = await Promise.all((await this.store.getAccounts()).map((a) => this.keys.decryptAccount(a)));
-    const logs: string[] = [];
     // 心跳降频基准必须在循环外取一次：原来在循环内取，多账号时 A 记账后 B 会被
     // "5 分钟内不记" 直接吞掉，导致 B 的心跳日志永久缺失。
     const lastHeartbeat = await this.store.getLastHeartbeatTime();
 
+    // 账号间并行：串行时 N 个账号最坏耗时叠加（单账号单轮最坏可达 60s+），
+    // 必然撞上下一分钟的 cron。并行后典型耗时约等于单个账号。
+    // 各账号只写自己的 sched_/alert_/fail_/backoff_ 键，settings 对象的并发写入互不干扰。
+    const ctx: AccountContext = {
+      settings,
+      notifier,
+      currentTime,
+      currentUserTime,
+      threshold,
+      shutdownMode,
+      thresholdAction,
+      keepAlive,
+      enableBilling,
+      userInterval,
+      lastHeartbeat,
+      minutesNow: Number(h) * 60 + Number(m),
+    };
+    // allSettled 而非 all：单账号异常不应连累其他账号（并行下 all 会让整轮结果
+    // 连同已完成的账号一起丢弃，比原串行更糟）
+    const results = await Promise.allSettled(accounts.map((account) => this.processAccount(account, ctx)));
+    const logs: string[] = [];
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.status === 'fulfilled') {
+        logs.push(r.value);
+      } else {
+        const id = accounts[i].access_key_id;
+        const msg = r.reason?.message || r.reason;
+        console.error('[monitor] 账号处理异常:', id, msg);
+        await this.store.addLog('error', `账号处理异常 [${id}]: ${msg}`).catch(() => {});
+        logs.push(`[${id}] 处理异常: ${msg}`);
+      }
+    }
 
-    for (const account of accounts) {
+    await this.store.updateLastRunTime(currentTime);
+    return logs.join('\n');
+  }
+
+  /** 单账号一轮处理（定时 → 采集 → 熔断 → 保活 → 账单预热） */
+  private async processAccount(account: Account, ctx: AccountContext): Promise<string> {
+    const {
+      settings,
+      notifier,
+      currentTime,
+      currentUserTime,
+      threshold,
+      shutdownMode,
+      thresholdAction,
+      keepAlive,
+      enableBilling,
+      userInterval,
+      lastHeartbeat,
+      minutesNow,
+    } = ctx;
+    {
       const logPrefix = `[${account.access_key_id}]`;
       const actions: string[] = [];
       let forceRefresh = false;
@@ -140,7 +222,6 @@ export class Monitor {
       // ---- 1. 定时任务（按 Asia/Shanghai 时间）----
       // 到点后 SCHEDULE_CATCHUP_MINUTES 分钟内都算"该执行"：cron 漏跑一两次也能补上，
       // 去重键按"计划所属日期 + 计划时间"生成，同一天同一计划点只执行一次。
-      const minutesNow = Number(h) * 60 + Number(m);
       const planWindow = (plan: string): { inWindow: boolean; key: string } => {
         const at = parseHHMM(plan);
         if (at < 0) return { inWindow: false, key: '' };
@@ -317,11 +398,8 @@ export class Monitor {
       if (actions.length > 0 || currentTime - lastHeartbeat >= 300) {
         await this.store.addLog('heartbeat', logLine);
       }
-      logs.push(logLine);
+      return logLine;
     }
-
-    await this.store.updateLastRunTime(currentTime);
-    return logs.join('\n');
   }
 
   /** 面板状态卡片 — 只读 D1 缓存，不触发任何阿里云调用

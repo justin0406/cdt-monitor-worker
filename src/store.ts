@@ -151,6 +151,31 @@ export class Store {
     return parseInt(v || '0', 10) || 0;
   }
 
+  // ============ 监控互斥锁 ============
+  /** 尝试获取监控锁（CAS）。cron 不会排队，上一轮跑超 60s 时 Cloudflare 会并发调起
+   *  下一轮；无锁会导致定时开关机与告警通知被重复触发。
+   *  锁值 = 持锁开始时间戳；超过 ttl 秒视为上一轮已崩溃，允许抢占。
+   *  返回 true 表示本轮拿到锁，调用方必须在 finally 里 releaseMonitorLock。 */
+  async acquireMonitorLock(ttlSeconds = 170): Promise<boolean> {
+    const t = now();
+    // 首次插入：只在键不存在时成功
+    const ins = await this.db
+      .prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
+      .bind('monitor_lock', String(t))
+      .run();
+    if (Number(ins?.meta?.changes || 0) === 1) return true;
+    // 已有锁：仅当已过期时抢占（单条 UPDATE，条件在 SQL 内判定，天然原子）
+    const upd = await this.db
+      .prepare('UPDATE settings SET value = ? WHERE key = ? AND CAST(value AS INTEGER) < ?')
+      .bind(String(t), 'monitor_lock', t - ttlSeconds)
+      .run();
+    return Number(upd?.meta?.changes || 0) === 1;
+  }
+
+  async releaseMonitorLock(): Promise<void> {
+    await this.db.prepare("UPDATE settings SET value = '0' WHERE key = ?").bind('monitor_lock').run();
+  }
+
   isInitialized(settings: Record<string, string>): boolean {
     return !!settings['admin_password'];
   }
