@@ -181,13 +181,17 @@ export class Store {
     };
   }
 
-  /** 配置全量保存：账号增量同步（对应 updateConfig 的账号部分） */
+  /** 配置全量保存：账号增量同步（对应 updateConfig 的账号部分）
+   *  身份匹配优先用主键 id（前端回传），仅在缺 id 时回落到 AK|region|instance 复合键。
+   *  早期实现只用复合键：用户改 region 或 instance 后匹配失败 → 旧行被删、新行以空
+   *  secret 插入，监控静默失效。 */
   async syncAccounts(newAccounts: any[]): Promise<void> {
     const existing = await this.getAccounts();
-    const existingMap = new Map<string, number>();
+    const byId = new Map<number, Account>();
+    const byComposite = new Map<string, number>();
     for (const row of existing) {
-      const key = `${row.access_key_id}|${row.region_id}|${row.instance_id || ''}`;
-      existingMap.set(key, row.id);
+      byId.set(row.id, row);
+      byComposite.set(`${row.access_key_id}|${row.region_id}|${row.instance_id || ''}`, row.id);
     }
     const keptIds: number[] = [];
     const stmts = [];
@@ -205,16 +209,22 @@ export class Store {
         acc.remark || '',
         acc.siteType || 'china',
       ];
-      const existingId = existingMap.get(compositeKey);
+      // 1) 优先按 id；2) 缺 id 或 id 已失效时回落复合键；3) 同一行不能被两条配置重复占用
+      let existingId: number | undefined = acc.id != null ? Number(acc.id) : undefined;
+      if (existingId !== undefined && !byId.has(existingId)) existingId = undefined;
+      if (existingId === undefined) existingId = byComposite.get(compositeKey);
+      if (existingId !== undefined && keptIds.includes(existingId)) existingId = undefined;
+
       if (existingId !== undefined) {
         keptIds.push(existingId);
+        // id 已是稳定身份，AK ID 一并更新（用户可能只改了 AccessKey ID）
         stmts.push(
           this.db
             .prepare(
-              `UPDATE accounts SET access_key_secret=?, region_id=?, instance_id=?, max_traffic=?,
+              `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, max_traffic=?,
                schedule_enabled=?, start_time=?, stop_time=?, remark=?, site_type=? WHERE id=?`,
             )
-            .bind(...params, existingId),
+            .bind(acc.AccessKeyId, ...params, existingId),
         );
       } else {
         stmts.push(
@@ -229,7 +239,7 @@ export class Store {
       }
     }
 
-    const deleteIds = [...existingMap.values()].filter((id) => !keptIds.includes(id));
+    const deleteIds = [...byId.keys()].filter((id) => !keptIds.includes(id));
     if (deleteIds.length) {
       const ph = deleteIds.map(() => '?').join(',');
       stmts.push(this.db.prepare(`DELETE FROM accounts WHERE id IN (${ph})`).bind(...deleteIds));

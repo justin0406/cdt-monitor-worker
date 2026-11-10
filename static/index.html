@@ -1545,6 +1545,7 @@
                             if (typeof acc.maxTraffic === 'undefined') acc.maxTraffic = 200;
                             if (typeof acc.remark === 'undefined') acc.remark = '';
                             if (typeof acc.siteType === 'undefined') acc.siteType = 'china';
+                            // acc.id 由后端回传，原样保留用于保存时的行匹配；老版本无 id 时为 undefined
                         });
 
                         if (!data.Notification) {
@@ -1698,6 +1699,7 @@
 
                 const addAccount = () => {
                     if (!config.value.Accounts) config.value.Accounts = [];
+                    // 不带 id：新增账号由后端 INSERT
                     config.value.Accounts.push({ AccessKeyId: '', AccessKeySecret: '', maxTraffic: 200, regionId: '', instanceId: '', remark: '', siteType: 'china', schedule: { enabled: false, startTime: '', stopTime: '' } });
                 };
 

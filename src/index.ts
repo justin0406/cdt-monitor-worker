@@ -451,6 +451,8 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
 
   for (const row of accounts) {
     config.Accounts.push({
+      // 稳定身份：前端原样回传，保存时据此匹配已有行（改 region/instance 不再丢密钥）
+      id: row.id,
       AccessKeyId: row.access_key_id,
       AccessKeySecret: maskSecret(await keys.decrypt(row.access_key_secret)),
       regionId: row.region_id,
@@ -511,14 +513,21 @@ function pickSecret(incoming: any): string | null {
 
 async function resolveAccountSecrets(store: Store, incoming: any[], keys: Keystore): Promise<any[]> {
   const existing = await store.getAccounts();
-  const map = new Map<string, string>();
+  const byId = new Map<number, string>();
+  const byComposite = new Map<string, string>();
   for (const row of existing) {
-    map.set(`${row.access_key_id}|${row.region_id}|${row.instance_id || ''}`, row.access_key_secret);
+    byId.set(row.id, row.access_key_secret);
+    byComposite.set(`${row.access_key_id}|${row.region_id}|${row.instance_id || ''}`, row.access_key_secret);
   }
   return Promise.all(
     incoming.map(async (acc: any) => {
-      const key = `${acc.AccessKeyId}|${acc.regionId}|${acc.instanceId || ''}`;
-      const kept = map.get(key) || '';
+      // 与 syncAccounts 保持一致：id 优先，缺 id 回落复合键。
+      // 否则用户只改 region/instance 时匹配失败，密钥会被清空。
+      const id = acc.id != null ? Number(acc.id) : NaN;
+      const kept =
+        (Number.isFinite(id) ? byId.get(id) : undefined) ??
+        byComposite.get(`${acc.AccessKeyId}|${acc.regionId}|${acc.instanceId || ''}`) ??
+        '';
       const secret = pickSecret(acc.AccessKeySecret);
       // 新填明文 → 加密；掩码/留空 → 保留库中原值（密文原样保留，encrypt 内部会跳过已加密值）
       const finalSecret = secret === null ? kept : await keys.encrypt(secret);
