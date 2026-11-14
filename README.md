@@ -1,60 +1,91 @@
 # CDT-Monitor Worker ☁️
 
 > [wang4386/CDT-Monitor](https://github.com/wang4386/CDT-Monitor) 的 **Cloudflare Workers 移植版**
-> 阿里云 CDT 流量监控与自动化熔断工具，完整保留原版全部功能，零服务器成本部署。
+> 阿里云 CDT 流量监控与自动化熔断工具，零服务器成本部署。
 
-## 功能（与原版 100% 对齐）
+基于原版 **PHP + SQLite + Crontab** 实现移植而来（对应上游 PHP 时代的功能基线）。上游 2026-07 起已重写为 Go 单进程版（v2），本版未跟进 v2 的全部新功能，差异见 [与原版的差异](#与原版的差异)。
 
-- ✅ **多账号聚合监控** — 统一面板管理多个阿里云账号 CDT 流量与 ECS 实例状态
-- ✅ **流量熔断** — 阈值自定义（默认 95%），超限自动停机（普通/节省停机）或仅告警
-- ✅ **实例保活** — 抢占式实例在工作时段意外关机自动拉起
-- ✅ **定时任务** — 每日定时开关机计划（Asia/Shanghai 时区）
-- ✅ **通知推送** — SMTP 邮件 / Telegram / Webhook / Bark，支持测试发送
-- ✅ **费用分析** — 余额 + 实例当月账单（BSS API，带 6 小时缓存）
-- ✅ **历史图表** — 近 24 小时曲线 + 近 30 天柱状图（ECharts）
-- ✅ **系统日志** — 动作日志 / 心跳日志双 Tab，自动清理
-- ✅ **登录保护** — HMAC 签名会话 Cookie（密钥可由 `SESSION_SECRET` 指定）+ IP 失败锁定（15 分钟 5 次）
-- ✅ **组件 API** — `GET /api/v1/status` + Bearer Key，兼容 [CDT-Monitor-scriptable.js](https://github.com/yisaings/surge/blob/main/CDT-Monitor-scriptable.js) 桌面小组件
-- ✅ **前端面板** — 原版 Vue + Tailwind 面板，未改动一行 UI 逻辑
+## 功能
 
-## 架构对比
+**监控与熔断**
+
+- **多账号聚合监控** — 统一面板管理多个阿里云账号的 CDT 流量与 ECS 实例状态
+- **流量熔断** — 阈值自定义（默认 95%），超限自动停机（普通/节省停机）或仅告警；超限期间只告警一次，回落到阈值以下自动复位
+- **费用分析** — 账户余额 + 实例当月账单（BSS API，6 小时缓存）
+- **历史图表** — 近 24 小时曲线 + 近 30 天柱状图（ECharts，按需加载）
+
+**自动化**
+
+- **实例保活** — 抢占式实例在工作时段意外关机后自动拉起
+- **定时开关机** — 每日定时计划（Asia/Shanghai），带 30 分钟补跑窗口
+- **账号级并行采集** — 多账号同时采集，耗时约等于单账号
+- **cron 互斥** — 上一轮超时未结束时跳过本轮，避免重复开关机与重复告警
+
+**通知**
+
+- **四渠道推送** — SMTP 邮件 / Telegram / Webhook / Bark，均支持面板内测试发送
+
+**安全**
+
+- **密钥加密落盘** — AK Secret、通知凭据、API Key、管理员密码以 AES-256-GCM 加密存于 D1
+- **登录保护** — HMAC 签名会话 Cookie + IP 失败锁定（15 分钟内 5 次）
+- **密钥掩码** — 前端只拿 `********后4位`，留空或保持掩码即表示不修改
+
+**接口**
+
+- **组件 API** — `GET /api/v1/status` + Bearer Key，兼容 [CDT-Monitor-scriptable.js](https://github.com/yisaings/surge/blob/main/CDT-Monitor-scriptable.js) 桌面小组件
+- **前端面板** — 沿用原版 Vue + Tailwind 设计，新增 Bark 标签页与若干交互修正
+
+## 架构
 
 | | 原版 (PHP) | 本版 (Workers) |
 |---|---|---|
-| 运行环境 | PHP 8 + Nginx + Composer | **Cloudflare Workers（免费额度）** |
-| 存储 | SQLite 文件 | **D1 数据库** |
-| 定时任务 | Crontab 每分钟 | **Workers Cron Triggers 每分钟** |
+| 运行环境 | PHP 8 + Nginx + Composer | **Cloudflare Workers 免费套餐** |
+| 存储 | SQLite 文件 | **D1**（免费 5 GB / 500 万行读/天 / 10 万行写/天） |
+| 定时任务 | Crontab 每分钟 | **Cron Triggers 每分钟**（带互斥锁） |
 | 阿里云 API | alibabacloud SDK | 原生 fetch + HMAC-SHA1 签名（WebCrypto） |
-| SMTP | PHPMailer | Workers Socket API 实现（SSL/STARTTLS） |
-| 费用 | VPS 月租 | **免费**（10 万请求/天） |
+| SMTP | PHPMailer | Workers Socket API（465/SSL、587/STARTTLS） |
+| 密钥存储 | 明文 | **AES-256-GCM 加密** |
+| 费用 | VPS 月租 | **免费**（Workers 10 万请求/天，单请求 CPU 10 ms） |
+
+采集与展示分离：面板与组件 API **只读 D1 缓存**，所有阿里云调用统一由每分钟 cron 收敛，因此刷新面板不会消耗阿里云 API 配额。
 
 ## 部署
 
-### 🚀 方式一：Workers Builds（Git 集成，push 即自动部署，全自动）
+### 方式一：Workers Builds（Git 集成，push 即自动部署）
 
-连接你**已有的** GitHub 仓库，代码 push 后 Cloudflare 自动重新部署，**无需手动创建/绑定任何资源**（D1 数据库由 wrangler auto-provision 自动创建并绑定）。
+连接你**已有的** GitHub 仓库，push 后 Cloudflare 自动重新部署。D1 由 wrangler auto-provision 自动创建并绑定，无需手动建库。
 
 1. **连接仓库**
    - Dashboard → Workers & Pages → **Create** → **Workers** → **Deploy with Git**
-   - 授权 GitHub → 选择 `justin0406/cdt-monitor-worker` → 分支 `main`
+   - 授权 GitHub → 选择仓库 → 分支 `main`
    - 构建/部署命令保持默认（`npm run deploy`）
-2. **设置会话密钥**（强烈建议，否则会话密钥会在首次请求时随机生成并存到 D1）
-   - 本地执行：`npx wrangler secret put SESSION_SECRET`（随便一段 32 位以上随机串）
-   - 可选：`npx wrangler secret put MASTER_KEY`（填 `openssl rand -hex 32` 的输出）——作为密钥加密落盘的主密钥；不设置则从 SESSION_SECRET 派生。**部署后更换会导致已存密文无法解密，需在面板重填各密钥**
-3. **添加 Cron 触发器**（监控需要，可选但建议）
+
+2. **设置密钥**（**必须在首次访问面板之前完成**）
+   ```bash
+   npx wrangler secret put SESSION_SECRET   # 会话签名密钥，32 位以上随机串
+   npx wrangler secret put MASTER_KEY       # 填 openssl rand -hex 32 的输出
+   ```
+   - `SESSION_SECRET` 不设置时会自动生成并持久化到 D1，功能正常但不可控
+   - `MASTER_KEY` 是密钥加密的主密钥；不设置则从 `SESSION_SECRET` 派生
+   - ⚠️ **两个密钥都要在首次访问前设好**。首次访问会触发存量密钥加密，之后再改 `MASTER_KEY` 会导致已存密文无法解密，需在面板重填所有密钥
+
+3. **添加 Cron 触发器**
    - **Settings** → **Triggers** → **Cron Triggers** → `* * * * *`
-4. **初始化表结构**（首次部署后执行一次）
-   - 项目 → **Console** 运行（或本地执行）：
+   - 未配置时面板正常显示，但不会有新数据（会出现「监控心跳异常」提示）
+
+4. **表结构** — 无需手动初始化。Worker 在首次请求时自动建表（幂等）。如需手动执行：
    ```bash
    npx wrangler d1 execute cdt_monitor --remote --file=./schema.sql
    ```
-5. **完成** — 以后每次 `git push` 到 main 自动重新部署
 
-> 💡 `wrangler.toml` 中 D1 绑定只声明 `database_name` 不写 `database_id`，wrangler 部署时会自动创建同名数据库（若不存在）或复用（若已存在），无需手动绑定。
+5. **完成** — 以后每次 `git push` 到 main 自动重新部署。
 
-### 🚀 方式二：一键脚本（全自动）
+> 💡 `wrangler.toml` 中 D1 绑定只声明 `database_name`、不写 `database_id`，部署时 wrangler 会自动创建同名数据库（若不存在）或复用（若已存在）。
 
-只需 Node.js 18+，一条命令：
+### 方式二：一键脚本
+
+需要 **Node.js 22+**（wrangler 4 要求）：
 
 ```bash
 git clone git@github.com:justin0406/cdt-monitor-worker.git
@@ -68,26 +99,27 @@ cd cdt-monitor-worker
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/justin0406/cdt-monitor-worker)
 
-点击按钮 → 授权 → 按引导创建资源并部署。⚠️ 每次部署独立，**代码更新不会自动重新部署**，且需要手动处理 D1 绑定，长期使用请用方式一或方式二。
+点击按钮 → 授权 → 按引导创建资源并部署。⚠️ 每次部署独立，**代码更新不会自动重新部署**，长期使用请用方式一或方式二。
+
+等价的手动命令：
 
 ```bash
 git clone git@github.com:justin0406/cdt-monitor-worker.git
 cd cdt-monitor-worker
 npm install
 npx wrangler d1 create cdt_monitor        # 把输出的 database_id 填入 wrangler.toml
-npx wrangler d1 execute cdt_monitor --remote --file=./schema.sql
 npx wrangler deploy
 ```
 
-部署成功后你会看到 `https://cdt-monitor.你的子域.workers.dev`。
+部署成功后地址为 `https://cdt-monitor.你的子域.workers.dev`。
 
 ### 初始化系统
 
-浏览器打开上面的 URL → 首次访问进入初始化向导 → 设置管理员密码 → 添加阿里云账号（AccessKey/Secret、区域、实例 ID、流量上限、定时计划）→ 保存。
+浏览器打开上面的地址 → 首次访问进入初始化向导 → 设置管理员密码 → 添加阿里云账号（AccessKey/Secret、区域、实例 ID、流量上限、定时计划）→ 保存。
 
 ## 对外组件 API
 
-面板地址之外，Worker 额外暴露一个只读接口，供 iPhone 桌面小组件 / 快捷指令 / 自建脚本使用：
+面板之外额外暴露一个只读接口，供 iPhone 桌面小组件 / 快捷指令 / 自建脚本使用：
 
 ```
 GET {面板地址}/api/v1/status
@@ -95,46 +127,63 @@ Authorization: Bearer <api_key>
 ```
 
 - `api_key` 在 **面板 → 系统配置 → API Key** 中查看/复制，可随时重置（旧 key 立即失效）
-- 该接口**只读 D1 缓存**，不触发任何阿里云调用，因此可以放心给组件高频轮询
-- 同时返回两套结构，方便不同脚本直接复用：
-- `data` — 与面板 `?action=get_status` 完全一致（`percentageOfUse` / `instanceStatus` / `cost.monthly_cost`…），适配直接读 `data[0]` 的组件脚本
-- `accounts` — 蛇形字段（`percentage` / `instance_status` / `monthly_cost`…），适配 `CDT-Monitor-scriptable.js`
+- **只读 D1 缓存**，不触发任何阿里云调用，可放心高频轮询
+- 数据由每分钟 cron 采集，返回的是「最近一次采集结果」，不是实时值
 
-示例（`accounts` 部分）：
+响应同时包含两套结构，方便不同脚本直接复用：
+
+| 字段 | 说明 |
+|---|---|
+| `accounts[]` | 蛇形命名，适配 `CDT-Monitor-scriptable.js` |
+| `data[]` | 与面板 `?action=get_status` 完全一致，适配直接读 `data[0]` 的脚本 |
+| `system_last_run` | 最近一次采集的 Unix 时间戳 |
+| `updated_at` | 本次响应的生成时间 |
+
+示例：
 
 ```json
 {
   "accounts": [{
     "account": "LTAI5tA***",
+    "remark": "香港-博客",
+    "region": "cn-hongkong",
     "region_name": "中国香港",
+    "status": "Running",
     "instance_status": "Running",
     "flow_used": 12.34,
     "flow_total": 200,
     "percentage": 6.17,
     "threshold": 95,
     "monthly_cost": 1.23,
+    "balance": "500.00",
     "currency": "CNY",
-    "last_updated": "2026-11-03 12:00:00"
+    "last_updated": "2026-11-14 12:00:00"
   }],
-  "system_last_run": 1793683369
+  "system_last_run": 1793683369,
+  "updated_at": "2026-11-14 12:00:05"
 }
 ```
 
-> 数据由每分钟的 cron 采集，组件拿到的是「最近一次采集结果」，不是实时值。
+> `monthly_cost` / `balance` 仅在开启「成本分析」后有值，否则为 `null`。
 
 ## 本地开发
 
+需要 Node.js 22+：
+
 ```bash
-npx wrangler d1 execute cdt_monitor --local --file=./schema.sql   # 初始化本地 D1
-npx wrangler dev --local                                          # 本地启动 :8787
-curl "http://localhost:8787/cdn-cgi/local/scheduled" -X POST      # 手动触发定时任务
+npm install
+npm run db:init                                    # 初始化本地 D1
+npx wrangler dev --local --test-scheduled          # 本地启动 :8787
+curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"   # 手动触发一次定时任务
 ```
+
+其他可用脚本：`npm run typecheck`（`tsc --noEmit`）。
 
 ## 阿里云权限要求
 
 监控账号的 AccessKey 建议使用 **RAM 子账号 + 自定义最小权限策略**（官方预置系统策略偏宽）：
 
-1. 进入 RAM 控制台 → **权限策略** → **创建权限策略** → **脚本编辑**，粘贴（三个占位符替换成你的实际值）：
+1. 进入 RAM 控制台 → **权限策略** → **创建权限策略** → **脚本编辑**，粘贴（占位符替换为实际值）：
 
    ```json
    {
@@ -168,20 +217,77 @@ curl "http://localhost:8787/cdn-cgi/local/scheduled" -X POST      # 手动触发
 - 不需要「费用分析」就删掉 bssapi 那段
 - 懒得精细控制时，可退回系统策略：`AliyunCDTReadOnlyAccess` + `AliyunECSReadOnlyAccess` + `AliyunECSFullAccess`（自动停机/开机需要）
 
-> ⚠️ 安全建议：不要把主账号 AccessKey 填入。启停权限被精确限制到实例 ARN，即使 AK 泄露也无法操作其他资源。
+> ⚠️ 不要把主账号 AccessKey 填入。启停权限被精确限制到实例 ARN，即使 AK 泄露也无法操作其他资源。
 
-## 注意事项
+## 运行机制
 
-- 定时任务按 **Asia/Shanghai** 时区执行（与原版 Docker 一致）
-- 定时开关机有 30 分钟补跑窗口：cron 漏跑一两次也会补上，同一计划点当天只执行一次
-- 通知渠道 SMTP 依赖 Workers 的 Socket API，免费计划可用；Bark 支持自建 Server
-- Telegram 支持自定义 API 代理地址（`proxy_type=custom`）
-- 敏感密钥（AK Secret、通知凭据、API Key、管理员密码）以 **AES-256-GCM 加密**存于 D1：可选设置 `MASTER_KEY` 作为主密钥（`openssl rand -hex 32`），未设置时从 `SESSION_SECRET` 派生；旧版本存量的明文会在升级后首次运行时自动重加密
-- 数据存在 Cloudflare D1（免费 5GB），请勿公开面板地址
-- 前端拿到的密钥一律是掩码（`********后4位`），留空或保持掩码保存表示"不修改"
-- 面板接口除非显式标注，均需要登录态；写操作只接受 POST
-- 静态资源通过 `static/_headers` 设置长缓存，`index.html` 保持 no-cache，升级后刷新即可生效
+理解这几点有助于排查异常：
+
+**采集频率** — 稳态按「接口调用频率」设置（默认 10 分钟）；实例处于 `Starting` / `Stopping` / `Pending` 等过渡态时自动加速到 1 分钟；每个整点强制采集一次以落小时统计点。连续 2 次失败后进入 5 分钟退避，避免把阿里云 API 打满。
+
+**定时开关机** — 计划时刻后 30 分钟内都算「该执行」，cron 漏跑一两次也能补上。去重键为「计划所属日期 + 计划时间」，同一天同一计划点只执行一次；跨零点的计划正确归属前一天。
+
+**cron 互斥** — 每分钟触发，但上一轮未结束时本轮直接跳过（日志输出 `skipped: previous run still in progress`）。锁有 170 秒 TTL，异常退出后自动恢复。偶发跳过属正常。
+
+**数据保留**（每小时清理一次）
+
+| 数据 | 保留 |
+|---|---|
+| 心跳日志 | 3 天 |
+| 动作日志（info/warning/error） | 30 天 |
+| 小时流量统计 | 48 小时 |
+| 日流量统计 | 60 天 |
+| 账单缓存 | 90 天 |
+| 登录失败计数 | 窗口过期即清理（15 分钟） |
+
+**时区** — 所有定时逻辑按 **Asia/Shanghai** 计算（与原版 Docker 一致），与 Worker 运行所在地无关。
+
+## 常见问题
+
+**面板显示「监控心跳异常：计划任务可能未运行」**
+Cron 触发器未配置或未生效。检查 Settings → Triggers → Cron Triggers 是否有 `* * * * *`。
+
+**部署后页面报「数据库连接失败」**
+D1 未正确绑定。检查 `wrangler.toml` 的 `[[d1_databases]]` 与部署日志中的绑定信息。
+
+**日志持续出现 `skipped: previous run still in progress`**
+说明单轮采集稳定超过 60 秒。偶发正常；持续出现时检查是否有账号卡在重试退避中（阿里云接口超时）。
+
+**邮件发不出去**
+Workers 禁止 25 端口出站。请使用 **465（SSL）** 或 **587（STARTTLS）**。若服务商要求 25 端口则无法在本平台使用。
+
+**忘记管理员密码**
+无找回功能。需在 D1 中清除 `admin_password` 后重新进入初始化向导：
+```bash
+npx wrangler d1 execute cdt_monitor --remote --command "DELETE FROM settings WHERE key='admin_password'"
+```
+
+**改了 MASTER_KEY 后所有密钥失效**
+这是设计行为（旧密文无法解密）。在面板中重新填写各账号 AccessKey Secret 与通知凭据即可。
+
+## 安全说明
+
+- 敏感字段（AK Secret、SMTP 密码、Telegram Token、Bark Device Key、API Key、管理员密码）以 AES-256-GCM 加密存储，主密钥来自 `MASTER_KEY`，未设置时从 `SESSION_SECRET` 经 HKDF 派生
+- 旧版本升级上来的明文数据，会在首次运行时自动重加密（幂等）
+- 会话为 HMAC 签名 Cookie（7 天有效，HttpOnly + SameSite=Lax），无服务端会话表；如需强制全体下线，更换 `SESSION_SECRET`
+- 所有写操作只接受 POST；API 响应附带 `nosniff` / `DENY` / `no-referrer` 安全头
+- 数据存于 Cloudflare D1，**请勿公开面板地址**
+
+## 与原版的差异
+
+**本版独有**
+
+- 组件 API（`/api/v1/status`）与 Bark 通知渠道
+- 密钥加密落盘、cron 互斥锁、账号级并行采集、30 分钟补跑窗口
+
+**上游 v2 已有、本版未跟进**
+
+- 每日流量日报（按定时时段统计消耗）
+- 每实例级设置（保活 / 停机模式下放到账号）
+- 五字段 Cron 表达式定时
+- 实例公网 IPv4 / IPv6 展示
+- 钉钉 Webhook 加签
 
 ## License
 
-MIT
+MIT。本版为 [wang4386/CDT-Monitor](https://github.com/wang4386/CDT-Monitor)（Copyright © 2026 青柠）的 Cloudflare Workers 移植，遵循上游同一许可证；详见 [LICENSE](./LICENSE)。
