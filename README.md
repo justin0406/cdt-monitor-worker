@@ -179,6 +179,10 @@ curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"   # 手动触发一次�
 
 其他可用脚本：`npm run typecheck`（`tsc --noEmit`）。
 
+`static/` 下的 `tailwind-compiled.css`、`vue.global.prod.js`、`echarts.min.js` 是**预编译产物**：
+CSS 由 Tailwind CLI 从源码类名生成（`npx tailwindcss -i ./static/input.css -o ./static/tailwind-compiled.css --minify`），
+Vue/ECharts 直接取官方 dist 文件放进来。升级时整文件替换，不要手改后再提交。
+
 ## 阿里云权限要求
 
 监控账号的 AccessKey 建议使用 **RAM 子账号 + 自定义最小权限策略**（官方预置系统策略偏宽）：

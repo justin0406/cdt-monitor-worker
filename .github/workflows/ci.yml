@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装锁定依赖
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # src/time.ts 是零依赖纯函数模块，node strip-types 可直接执行
+      - name: 时间窗口回归测试
+        run: node --experimental-strip-types --test test/time.test.mjs
+
+      - name: Wrangler dry-run（不实际部署）
+        run: npx wrangler deploy --dry-run --outdir ./dist-dry

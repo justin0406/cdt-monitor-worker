@@ -315,6 +315,15 @@ export async function sendWebhook(
 
 // ==================== 组装 ====================
 
+/** 邮件模板的动态字段全部来自 remark/实例 ID/错误文本，必须转义后进 HTML */
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export function renderEmailTemplate(title: string, summary: string, details: { label: string; value: string; highlight?: boolean }[], type = 'info'): string {
   let color = '#007AFF';
   if (type === 'warning') color = '#FF3B30';
@@ -324,8 +333,8 @@ export function renderEmailTemplate(title: string, summary: string, details: { l
     .map((item) => {
       const valColor = item.highlight ? color : '#1C1C1E';
       return `<tr style='border-bottom: 1px solid #F2F2F7;'>
-        <td style='padding: 12px 0; color: #8E8E93; font-size: 14px; width: 40%;'>${item.label}</td>
-        <td style='padding: 12px 0; color: ${valColor}; font-size: 14px; font-weight: 600; text-align: right;'>${item.value}</td>
+        <td style='padding: 12px 0; color: #8E8E93; font-size: 14px; width: 40%;'>${escapeHtml(item.label)}</td>
+        <td style='padding: 12px 0; color: ${valColor}; font-size: 14px; font-weight: 600; text-align: right;'>${escapeHtml(item.value)}</td>
       </tr>`;
     })
     .join('\n');
@@ -338,8 +347,8 @@ export function renderEmailTemplate(title: string, summary: string, details: { l
 <tr><td style='height: 6px; background-color: ${color};'></td></tr>
 <tr><td style='padding: 40px 30px;'>
 <div style='color: ${color}; font-size: 12px; font-weight: 700; text-transform: uppercase; margin-bottom: 8px;'>CDT MONITOR</div>
-<h1 style='margin: 0 0 10px 0; font-size: 24px; color: #1C1C1E;'>${title}</h1>
-<p style='margin: 0 0 30px 0; font-size: 15px; color: #8E8E93;'>${summary}</p>
+<h1 style='margin: 0 0 10px 0; font-size: 24px; color: #1C1C1E;'>${escapeHtml(title)}</h1>
+<p style='margin: 0 0 30px 0; font-size: 15px; color: #8E8E93;'>${escapeHtml(summary)}</p>
 <table width='100%' border='0' cellspacing='0' cellpadding='0' style='border-top: 1px solid #F2F2F7;'>${rows}</table>
 </td></tr>
 <tr><td style='background-color: #FAFAFC; padding: 20px; text-align: center; color: #AEAEB2; font-size: 12px;'>&copy; ${new Date().getFullYear()} CDT Monitor</td></tr>

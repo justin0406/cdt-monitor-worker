@@ -166,7 +166,13 @@ export default {
     }
 
     const store = new Store(env.DB);
-    await store.ensureSchema().catch(() => {});
+    try {
+      await store.ensureSchema();
+    } catch (e: any) {
+      // 静默吞掉会让后续每个查询以 "no such table" 暴露成 500，看不到根因
+      console.error('[schema] ensure failed:', e?.message || e);
+      return json({ error: 'Service temporarily unavailable (schema init failed)' }, 503);
+    }
     const sessionSecret = await resolveSecret(env, store);
     const keys = await createKeystore(env.MASTER_KEY || sessionSecret);
     await migrateSecretEncryption(store, keys).catch(() => {});
@@ -284,7 +290,8 @@ export default {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const { webhook } = (await request.json()) as any;
           const settings = await keys.decryptSettings(await store.getAllSettings());
-          const result = await new Notifier(settings).sendTestWebhook(webhook || {});
+          // 前端拿到的是掩码值，测试时若未重填则回落到库中真实配置（与 tg/bark 一致）
+          const result = await new Notifier(settings).sendTestWebhook(sanitizeOverride(webhook || {}, ['url', 'headers', 'body']));
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'send_test_bark': {
@@ -344,7 +351,12 @@ async function handleWidgetApi(request: Request, env: Env): Promise<Response> {
     return json({ error: 'Method Not Allowed' }, 405, { Allow: 'GET' });
   }
   const store = new Store(env.DB);
-  await store.ensureSchema().catch(() => {});
+  try {
+    await store.ensureSchema();
+  } catch (e: any) {
+    console.error('[schema] ensure failed:', e?.message || e);
+    return json({ error: 'Service temporarily unavailable (schema init failed)' }, 503);
+  }
 
   const apiKeyRaw = await store.getSetting('api_key');
   if (!apiKeyRaw) {
@@ -364,7 +376,12 @@ async function handleWidgetApi(request: Request, env: Env): Promise<Response> {
 
 async function runMonitor(env: Env): Promise<void> {
   const store = new Store(env.DB);
-  await store.ensureSchema().catch(() => {});
+  try {
+    await store.ensureSchema();
+  } catch (e: any) {
+    console.error('[schema] ensure failed, skip monitor run:', e?.message || e);
+    return;
+  }
   const keys = await createKeystore(env.MASTER_KEY || (await resolveSecret(env, store)));
   await migrateSecretEncryption(store, keys).catch(() => {});
   const monitor = new Monitor(store, keys);

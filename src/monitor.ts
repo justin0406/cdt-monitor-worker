@@ -6,6 +6,7 @@ import { AliyunClient } from './aliyun';
 import type { Keystore } from './keystore';
 import { Store, shanghaiTimeStr, shanghaiHourMinute, shanghaiMonth, shanghaiHM, shanghaiDate, fmtTime } from './store';
 import { Notifier } from './notify';
+import { isTimeInRange, parseHHMM } from './time';
 
 const REGION_NAMES: Record<string, string> = {
   'cn-hongkong': '中国香港',
@@ -29,24 +30,11 @@ const REGION_NAMES: Record<string, string> = {
 
 const TRANSIENT_STATES = ['Starting', 'Stopping', 'Pending', 'Unknown'];
 
-/** "HH:mm" → 当天分钟数，非法返回 -1 */
-function parseHHMM(value: string): number {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(value || '').trim());
-  if (!m) return -1;
-  const hh = Number(m[1]);
-  const mm = Number(m[2]);
-  if (hh > 23 || mm > 59) return -1;
-  return hh * 60 + mm;
-}
+// parseHHMM / isTimeInRange 收敛到 ./time（store 落库规范化也用它，
+// 且可脱离 Workers 运行时直接单测）
 
 /** 计划任务补跑窗口（分钟）：cron 漏跑一两次也能在窗口内补上 */
 const SCHEDULE_CATCHUP_MINUTES = 30;
-
-function isTimeInRange(current: string, start: string, end: string): boolean {
-  if (!start || !end) return false;
-  if (start < end) return current >= start && current < end;
-  return current >= start || current < end;
-}
 
 /** 单轮监控的共享上下文（循环外算一次，各账号只读） */
 interface AccountContext {

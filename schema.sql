@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS traffic_hourly (
   recorded_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_traffic_hourly_unique ON traffic_hourly (account_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_traffic_hourly_time ON traffic_hourly (recorded_at);
 
 CREATE TABLE IF NOT EXISTS traffic_daily (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS traffic_daily (
   recorded_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_traffic_daily_unique ON traffic_daily (account_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_traffic_daily_time ON traffic_daily (recorded_at);
 
 CREATE TABLE IF NOT EXISTS billing_cache (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

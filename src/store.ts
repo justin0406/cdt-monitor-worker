@@ -2,6 +2,7 @@
  * D1 数据访问层 — 对应原版 Database.php + ConfigManager.php
  */
 import type { Account } from './aliyun';
+import { normalizeHHMM } from './time';
 
 export interface Prepared {
   bind(...args: any[]): Prepared;
@@ -60,6 +61,9 @@ const SCHEMA_STATEMENTS = [
     recorded_at INTEGER
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_traffic_hourly_unique ON traffic_hourly (account_id, recorded_at)`,
+  // pruneStats 按纯 recorded_at 谓词清理，(account_id, recorded_at) 索引用不上，
+  // 没有这条就是全表扫描
+  `CREATE INDEX IF NOT EXISTS idx_traffic_hourly_time ON traffic_hourly (recorded_at)`,
   `CREATE TABLE IF NOT EXISTS traffic_daily (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER,
@@ -67,6 +71,7 @@ const SCHEMA_STATEMENTS = [
     recorded_at INTEGER
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_traffic_daily_unique ON traffic_daily (account_id, recorded_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_daily_time ON traffic_daily (recorded_at)`,
   `CREATE TABLE IF NOT EXISTS billing_cache (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL,
@@ -229,8 +234,10 @@ export class Store {
         acc.instanceId || '',
         acc.maxTraffic,
         acc.schedule?.enabled ? 1 : 0,
-        acc.schedule?.startTime || '',
-        acc.schedule?.stopTime || '',
+        // 落库前规范化成两位 HH:mm：API 直连可能传 "9:00"，字符串窗口比较
+        // 曾因此把窗口反转；非法值存空串（窗口视为未配置）
+        normalizeHHMM(acc.schedule?.startTime),
+        normalizeHHMM(acc.schedule?.stopTime),
         acc.remark || '',
         acc.siteType || 'china',
       ];
