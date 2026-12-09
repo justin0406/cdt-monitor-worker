@@ -438,6 +438,7 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
     enable_billing: settings['enable_billing'] === '1',
     daily_report_enabled: settings['daily_report_enabled'] === '1',
     daily_report_time: settings['daily_report_time'] || '23:58',
+    notify_keepalive_enabled: settings['notify_keepalive_enabled'] !== '0',
     Notification: {
       email_enabled: settings['notify_email_enabled'] !== '0',
       email: settings['notify_email'] || '',
@@ -586,6 +587,7 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean }, 
     ['api_interval', data.api_interval ?? 600],
     ['enable_billing', data.enable_billing ? '1' : '0'],
     ['daily_report_enabled', data.daily_report_enabled ? '1' : '0'],
+    ['notify_keepalive_enabled', data.notify_keepalive_enabled === false ? '0' : '1'],
     // 空值回落默认 23:58；非法值存空串（monitor 里 parseHHMM<0 直接跳过，不会误发）
     ['daily_report_time', normalizeHHMM(data.daily_report_time || '23:58') || '23:58'],
   );

@@ -433,6 +433,40 @@ export class Notifier {
     return this.dispatch(title, `您的实例已执行${actionType}操作`, details, 'info', textMsg, account.access_key_id);
   }
 
+  /** 保活事件通知（对应 mgmt 的 failover/keepalive 场景报告）。
+   *  一次连续故障最多三条：开始（只在首次下发时）、恢复、放弃 —— 中间轮次只改事件，
+   *  不发通知，否则 600 秒一轮的失败会变成手机上的骚扰。
+   *  开关独立于「定时任务邮件」：有人只要保活告警、不要每小时的开机停机提醒。 */
+  async notifyKeepalive(
+    kind: 'started' | 'recovered' | 'gaveup',
+    account: any,
+    opts: { attempts: number; detail?: string; window?: string } = { attempts: 0 },
+  ): Promise<true | string> {
+    if ((this.cfg['notify_keepalive_enabled'] ?? '1') !== '1') return true;
+    const labels: Record<string, string> = { started: '保活启动', recovered: '保活恢复', gaveup: '保活失败' };
+    const type = kind === 'gaveup' ? 'warning' : kind === 'recovered' ? 'success' : 'info';
+    const title = labels[kind];
+    const maskedKey = String(account?.access_key_id ?? '').slice(0, 7) + '***';
+    const summary =
+      kind === 'started'
+        ? '实例在工作窗口内非预期关机，已下发开机。'
+        : kind === 'recovered'
+          ? '实例已确认 Running，本次保活结束。'
+          : '多次下发开机仍未能拉起，请人工确认。';
+    const details = [
+      { label: '账号 ID', value: maskedKey },
+      { label: '实例 ID', value: String(account?.instance_id ?? '-') },
+      { label: '地域', value: String(account?.region_id ?? '-') },
+      { label: '事件', value: labels[kind], highlight: true },
+      { label: '尝试次数', value: String(opts.attempts) },
+      { label: '运行窗口', value: opts.window || '全天' },
+      { label: '说明', value: opts.detail || summary },
+      { label: '时间', value: nowText() },
+    ];
+    const textMsg = `【CDT Monitor】${title}\n账号 ID: ${maskedKey}\n实例 ID: ${String(account?.instance_id ?? '-')}\n尝试次数: ${opts.attempts}\n运行窗口: ${opts.window || '全天'}\n说明: ${opts.detail || summary}\n时间: ${nowText()}`;
+    return this.dispatch(title, summary, details, type, textMsg, account?.access_key_id ?? '');
+  }
+
   async sendTrafficWarning(
     accessKeyId: string,
     traffic: number,

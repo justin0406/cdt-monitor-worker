@@ -70,3 +70,18 @@ CREATE TABLE IF NOT EXISTS billing_cache (
   updated_at INTEGER NOT NULL,
   UNIQUE(account_id, cache_type, billing_cycle)
 );
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  title TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  finished_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_events_open ON events (account_id, kind, status);
+CREATE INDEX IF NOT EXISTS idx_events_started ON events (started_at);

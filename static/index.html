@@ -212,6 +212,17 @@
                             {{ item.stopped_mode === 'StopCharging' ? '节省停机' : item.stopped_mode }}
                         </span>
                     </div>
+                    <div v-if="item.event" class="flex justify-between items-center">
+                        <span class="text-sm font-medium text-gray-500">保活</span>
+                        <span class="text-xs font-medium px-2 py-0.5 rounded-md bg-orange-50 text-orange-600 cursor-help"
+                            :title="item.event.detail">
+                            处理中 · 已试 {{ item.event.attempts }} 次
+                        </span>
+                    </div>
+                    <div v-if="item.lastKeepAlive" class="flex justify-between items-center">
+                        <span class="text-sm font-medium text-gray-500">上次保活</span>
+                        <span class="text-xs text-gray-400">{{ item.lastKeepAlive }}</span>
+                    </div>
                     <div v-if="isAdmin && item.cost && item.cost.enabled" class="flex justify-between items-center">
                         <span class="text-sm font-medium text-gray-500">本月费用</span>
                         <span v-if="!item.cost.error" class="text-xs font-medium">
@@ -595,6 +606,37 @@
                                 <label class="text-xs font-medium text-gray-500 ml-2">报告时间 (北京时间)</label>
                                 <input type="time" v-model="config.daily_report_time"
                                     class="bg-white/80 border border-gray-200 rounded-lg px-3 py-1 text-sm mr-2">
+                            </div>
+
+                            <div class="flex items-center justify-between pt-2">
+                                <div class="flex items-center gap-1">
+                                    <label class="text-xs font-medium text-gray-500 ml-2">保活告警</label>
+                                    <div class="group relative flex items-center">
+                                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
+                                            stroke-width="1.5" stroke="currentColor"
+                                            class="w-3.5 h-3.5 text-gray-400 cursor-help hover:text-gray-600 transition-colors">
+                                            <path stroke-linecap="round" stroke-linejoin="round"
+                                                d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
+                                        </svg>
+                                        <div
+                                            class="tooltip-content absolute bottom-full mb-2 w-64 md:w-72 p-4 bg-[#1C1C1E]/95 backdrop-blur-md text-white text-xs rounded-2xl shadow-[0_8px_30px_rgba(0,0,0,0.3)] z-50 border border-gray-700 pointer-events-none text-left leading-relaxed">
+                                            <p class="text-gray-300">实例在运行窗口内非预期关机时的通知：开始保活发一条，确认拉起发一条，
+                                                连续尝试仍失败发一条。中间轮次不再重复推送。独立于「定时任务邮件」。</p>
+                                            <div
+                                                class="absolute top-full left-10 md:left-1/2 md:-translate-x-1/2 -mt-2 border-8 border-transparent border-t-[#1C1C1E]/95">
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="relative inline-block w-10 mr-2">
+                                    <input type="checkbox" v-model="config.notify_keepalive_enabled" id="toggle-keepalive-notify"
+                                        class="peer sr-only" />
+                                    <label for="toggle-keepalive-notify"
+                                        class="block overflow-hidden h-5 w-10 rounded-full bg-gray-300 cursor-pointer transition-colors peer-checked:bg-[#1C1C1E]"></label>
+                                    <div
+                                        class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5">
+                                    </div>
+                                </div>
                             </div>
 
                             <div class="flex items-center justify-between pt-2">
@@ -1228,6 +1270,7 @@
                     traffic_threshold: 95,
                     daily_report_enabled: false,
                     daily_report_time: '23:58',
+                    notify_keepalive_enabled: true,
                     shutdown_mode: 'KeepCharging',
                     threshold_action: 'stop_and_notify',
                     keep_alive: false,
@@ -1643,6 +1686,7 @@
                         if (typeof data.enable_billing === 'undefined') data.enable_billing = false;
                         if (typeof data.daily_report_enabled === 'undefined') data.daily_report_enabled = false;
                         if (!data.daily_report_time) data.daily_report_time = '23:58';
+                        if (typeof data.notify_keepalive_enabled === 'undefined') data.notify_keepalive_enabled = true;
 
                         config.value = data;
                     } catch (e) { console.error(e); }

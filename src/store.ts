@@ -86,7 +86,36 @@ const SCHEMA_STATEMENTS = [
     updated_at INTEGER NOT NULL,
     UNIQUE(account_id, cache_type, billing_cycle)
   )`,
+  // 事件表：一次连续故障只留一条（status=running），恢复后收尾
+  `CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    title TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_events_open ON events (account_id, kind, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_started ON events (started_at)`,
 ];
+
+/** 事件行：kind 目前只有 keepalive，留给后面的熔断/换班复用 */
+export interface EventRow {
+  id: number;
+  account_id: number;
+  kind: string;
+  status: string;
+  title: string;
+  detail: string;
+  attempts: number;
+  started_at: number;
+  updated_at: number;
+  finished_at: number;
+}
 
 export class Store {
   // 显式字段而非构造函数参数属性：node --experimental-strip-types 不支持参数属性，
@@ -349,6 +378,72 @@ export class Store {
 
   async updateLastKeepAlive(id: number, t: number): Promise<void> {
     await this.db.prepare('UPDATE accounts SET last_keep_alive_at=? WHERE id=?').bind(t, id).run();
+  }
+
+  // ============ events ============
+  /**
+   * 这台机器进行中的事件。一次连续故障只留一条：openEvent 之后每轮只改 detail /
+   * attempts，恢复才 closeEvent —— 否则每分钟一条「保活失败」，日志和通知都会刷屏。
+   */
+  async getOpenEvent(accountId: number, kind: string): Promise<EventRow | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM events WHERE account_id=? AND kind=? AND status='running' ORDER BY id DESC LIMIT 1")
+      .bind(accountId, kind)
+      .first<EventRow>();
+    return row || null;
+  }
+
+  /** 面板徽章用：所有进行中的事件 */
+  async getOpenEvents(): Promise<EventRow[]> {
+    const { results } = await this.db.prepare("SELECT * FROM events WHERE status='running' ORDER BY id DESC").all<EventRow>();
+    return results || [];
+  }
+
+  async openEvent(accountId: number, kind: string, title: string, detail: string, at = now()): Promise<number> {
+    const res = await this.db
+      .prepare(
+        "INSERT INTO events (account_id, kind, status, title, detail, attempts, started_at, updated_at) VALUES (?, ?, 'running', ?, ?, 0, ?, ?)",
+      )
+      .bind(accountId, kind, title, detail, at, at)
+      .run();
+    return Number(res?.meta?.last_row_id || 0);
+  }
+
+  async updateEvent(
+    id: number,
+    patch: { detail?: string; attempts?: number; title?: string },
+    at = now(),
+  ): Promise<void> {
+    const sets = ['updated_at=?'];
+    const args: any[] = [at];
+    if (patch.detail !== undefined) {
+      sets.push('detail=?');
+      args.push(patch.detail);
+    }
+    if (patch.attempts !== undefined) {
+      sets.push('attempts=?');
+      args.push(patch.attempts);
+    }
+    if (patch.title !== undefined) {
+      sets.push('title=?');
+      args.push(patch.title);
+    }
+    args.push(id);
+    await this.db.prepare(`UPDATE events SET ${sets.join(', ')} WHERE id=?`).bind(...args).run();
+  }
+
+  async closeEvent(id: number, status: 'done' | 'error', detail: string, at = now()): Promise<void> {
+    await this.db
+      .prepare('UPDATE events SET status=?, detail=?, updated_at=?, finished_at=? WHERE id=?')
+      .bind(status, detail, at, at, id)
+      .run();
+  }
+
+  async pruneEvents(keepDays = 30): Promise<void> {
+    await this.db
+      .prepare("DELETE FROM events WHERE status<>'running' AND finished_at>0 AND finished_at<?")
+      .bind(now() - keepDays * 86400)
+      .run();
   }
 
   // ============ logs ============

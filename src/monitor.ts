@@ -5,8 +5,18 @@ import type { Account, InstanceInfo } from './aliyun';
 import { AliyunClient } from './aliyun';
 import type { Keystore } from './keystore';
 import { Store, shanghaiTimeStr, shanghaiHourMinute, shanghaiMonth, shanghaiHM, shanghaiDate, fmtTime } from './store';
+import type { EventRow } from './store';
 import { Notifier } from './notify';
 import { isTimeInRange, parseHHMM } from './time';
+import { keepaliveWindow } from './window.ts';
+import {
+  judgeKeepalive,
+  KEEPALIVE_KIND,
+  KEEPALIVE_TRIES,
+  KEEPALIVE_STALL_SECONDS,
+  KEEPALIVE_GRACE_SECONDS,
+  TRANSIENT_STATUS,
+} from './events.ts';
 
 const REGION_NAMES: Record<string, string> = {
   'cn-hongkong': '中国香港',
@@ -142,6 +152,7 @@ export class Monitor {
       await this.store.pruneLogs();
       await this.store.pruneStats();
       await this.store.pruneBillingCache();
+      await this.store.pruneEvents();
       await this.store.saveSetting('last_prune', currentTime);
       settings['last_prune'] = String(currentTime);
     }
@@ -437,20 +448,120 @@ export class Monitor {
         await this.store.addLog('info', `流量回落至阈值以下 [${account.access_key_id}] 使用率:${usagePercent}%`);
       }
 
-      // ---- 4. 保活逻辑 ----
-      if (keepAlive && !isOverThreshold && !statusTransformed) {
-        if (account.schedule_enabled == 0 || isTimeInRange(currentUserTime, account.start_time, account.stop_time)) {
-          if (status === 'Stopped') {
-            if (await this.safeStart(account)) {
-              actions.push('保活启动');
-              await this.store.addLog('info', `执行保活启动 [${account.access_key_id}]`);
-              const mailRes = await notifier.notifySchedule('保活启动', account, '检测到实例在工作时段非预期关机，已尝试自动启动。');
+      // ---- 4. 保活逻辑（判死状态机 + 事件）----
+      // 旧实现「读到 Stopped 就发一次开机、每次都通知」有三个问题：过渡态读不到就
+      // 判死、每分钟一条重复通知、拉起失败无限重试。现在改为：
+      //   - 一次连续故障只留一条事件（store.events），OK 停 OK 关；
+      //   - 确实没在跑按次数（3 次）判死，正在起按时间（480 秒）兜底；
+      //   - 拉起成功不当结果，下一轮读到 Running 才收尾并发「已恢复」；
+      //   - 窗口外/保活关闭/熔断/本轮已下发定时指令时不动手，事件静默收尾。
+      {
+        const win = keepaliveWindow(
+          { scheduleEnabled: account.schedule_enabled, startTime: account.start_time, stopTime: account.stop_time },
+          minutesNow,
+        );
+        const open = await this.store.getOpenEvent(account.id, KEEPALIVE_KIND);
+
+        // 这些情况不保活，并且把开着的异常事件静默收尾（不发通知）：
+        // 保活被关掉、流量已熔断。熔断必须单独挡住 —— 否则「保活拉起 → 熔断停机」
+        // 每分钟来回震荡一次，实例永远处于 Starting/Stopping。
+        if (!keepAlive) {
+          if (open) await this.store.closeEvent(open.id, 'done', `保活已关闭（共尝试 ${open.attempts} 次）`, currentTime);
+        } else if (isOverThreshold) {
+          if (open) await this.store.closeEvent(open.id, 'done', `流量已达阈值，暂停保活（共尝试 ${open.attempts} 次）`, currentTime);
+        } else if (!statusTransformed) {
+          const decision = judgeKeepalive({
+            now: currentTime,
+            status,
+            inWindow: win.allowed,
+            state: open ? { since: open.started_at, tries: open.attempts } : null,
+            windowSummary: win.summary,
+            triesLimit: KEEPALIVE_TRIES,
+            stallSeconds: KEEPALIVE_STALL_SECONDS,
+            graceSeconds: KEEPALIVE_GRACE_SECONDS,
+          });
+
+          if (decision.action === 'resolve') {
+            const tried = open ? open.attempts : 0;
+            if (open) {
+              await this.store.closeEvent(open.id, 'done', `${decision.reason}（共尝试 ${tried} 次）`, currentTime);
+            }
+            if (tried > 0) {
+              actions.push('保活恢复');
+              await this.store.addLog('info', `保活已恢复 [${account.access_key_id}] ${decision.reason}`);
+              const mailRes = await notifier.notifyKeepalive('recovered', account, {
+                attempts: tried,
+                detail: decision.reason,
+                window: win.summary,
+              });
               await this.logNotificationResult(mailRes, account.access_key_id);
+            } else if (open) {
+              await this.store.addLog('info', `保活事件收尾 [${account.access_key_id}] ${decision.reason}`);
+            }
+          } else if (decision.action === 'watch') {
+            if (!open) {
+              await this.store.openEvent(account.id, KEEPALIVE_KIND, '保活中', decision.reason, currentTime);
+              await this.store.addLog('warning', `实例未运行（${status || '未知'}），开始保活观察 [${account.access_key_id}]`);
+              // 过渡态的首次观察不发通知：那多半是定时关机/别的流程刚下发的动作
+              if (!TRANSIENT_STATUS.includes(status)) {
+                const mailRes = await notifier.notifyKeepalive('started', account, {
+                  attempts: 0,
+                  detail: decision.reason,
+                  window: win.summary,
+                });
+                await this.logNotificationResult(mailRes, account.access_key_id);
+              }
+            } else {
+              await this.store.updateEvent(open.id, { detail: decision.reason }, currentTime);
+            }
+          } else if (decision.action === 'start') {
+            let eventId = open ? open.id : 0;
+            if (!eventId) {
+              eventId = await this.store.openEvent(account.id, KEEPALIVE_KIND, '保活中', decision.reason, currentTime);
+              const mailRes = await notifier.notifyKeepalive('started', account, {
+                attempts: decision.tries,
+                detail: decision.reason,
+                window: win.summary,
+              });
+              await this.logNotificationResult(mailRes, account.access_key_id);
+            }
+            const started = await this.safeStart(account);
+            await this.store.updateEvent(
+              eventId,
+              {
+                attempts: decision.tries,
+                detail: started
+                  ? `第 ${decision.tries} 次下发开机成功，等待就绪`
+                  : `第 ${decision.tries} 次下发开机失败`,
+              },
+              currentTime,
+            );
+            if (started) {
+              actions.push(decision.tries > 1 ? `保活启动#${decision.tries}` : '保活启动');
+              await this.store.addLog('info', `执行保活启动（第 ${decision.tries} 次）[${account.access_key_id}]`);
+              await this.store.updateLastKeepAlive(account.id, currentTime);
               await this.store.updateAccountStatus(account.id, traffic, 'Starting', currentTime);
               status = 'Starting';
             } else {
-              apiStatusLog += ' [保活启动失败,下次重试]';
+              apiStatusLog += ` [保活启动失败#${decision.tries}]`;
+              await this.store.addLog('warning', `保活启动失败（第 ${decision.tries} 次）[${account.access_key_id}]`);
             }
+            if (decision.milestone) {
+              await this.store.addLog('warning', `保活里程碑：已尝试 ${decision.tries} 次 [${account.access_key_id}] ${win.summary}`);
+            }
+          } else if (decision.action === 'giveup') {
+            const tried = open ? open.attempts : decision.tries;
+            if (open) {
+              await this.store.closeEvent(open.id, 'error', `${decision.reason}（共尝试 ${tried} 次）`, currentTime);
+            }
+            actions.push('保活失败');
+            await this.store.addLog('error', `保活失败 [${account.access_key_id}] ${decision.reason}`);
+            const mailRes = await notifier.notifyKeepalive('gaveup', account, {
+              attempts: tried,
+              detail: decision.reason,
+              window: win.summary,
+            });
+            await this.logNotificationResult(mailRes, account.access_key_id);
           }
         }
       }
@@ -485,9 +596,11 @@ export class Monitor {
     const accounts = await this.store.getAccounts();
     const billingCycle = shanghaiMonth();
 
+    // 进行中的事件一次性取出：面板只读缓存，不能按账号逐条查（N+1）
+    const openEvents = await this.store.getOpenEvents();
     const data = [];
     for (const account of accounts) {
-      data.push(await this.buildStatusItem(account, threshold, billingEnabled, billingCycle));
+      data.push(await this.buildStatusItem(account, threshold, billingEnabled, billingCycle, openEvents));
     }
     return { data, system_last_run: await this.store.getLastRunTime() };
   }
@@ -503,8 +616,9 @@ export class Monitor {
     const list: any[] = [];
     // data：与面板 get_status 完全一致的结构（兼容直接读 ?action=get_status 的脚本）
     const panelData: any[] = [];
+    const openEvents = await this.store.getOpenEvents();
     for (const account of accounts) {
-      const item = await this.buildStatusItem(account, threshold, billingEnabled, billingCycle);
+      const item = await this.buildStatusItem(account, threshold, billingEnabled, billingCycle, openEvents);
       panelData.push(item);
       list.push({
         account: item.account,
@@ -535,7 +649,13 @@ export class Monitor {
     };
   }
 
-  private async buildStatusItem(account: Account, threshold: number, billingEnabled: boolean, billingCycle: string): Promise<any> {
+  private async buildStatusItem(
+    account: Account,
+    threshold: number,
+    billingEnabled: boolean,
+    billingCycle: string,
+    openEvents: EventRow[] = [],
+  ): Promise<any> {
     const lastUpdate = account.updated_at || 0;
     const traffic = account.traffic_used;
     const status = account.instance_status || 'Unknown';
@@ -563,6 +683,14 @@ export class Monitor {
       public_ip: account.public_ip || '',
       lastUpdated: lastUpdate > 0 ? fmtTime(lastUpdate) : '尚未采集',
       remark: account.remark || '',
+      lastKeepAlive: account.last_keep_alive_at > 0 ? fmtTime(account.last_keep_alive_at) : '',
+      // 进行中的保活事件：卡片据此显示「保活中（第 2/3 次）」。
+      // 已收尾的事件不进卡片 —— 结论看日志和通知，卡片只回答「现在在不在处理」。
+      event: (() => {
+        const ev = openEvents.find((e) => e.account_id === account.id);
+        if (!ev) return null;
+        return { kind: ev.kind, attempts: ev.attempts, detail: ev.detail, since: ev.started_at };
+      })(),
     };
 
     if (billingEnabled) {
