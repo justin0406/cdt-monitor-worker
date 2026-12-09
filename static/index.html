@@ -200,6 +200,18 @@
                         <span class="text-sm font-medium text-gray-500">账号</span>
                         <span class="text-sm font-medium text-[#1C1C1E] font-mono">{{ item.account }}</span>
                     </div>
+                    <div v-if="item.public_ip" class="flex justify-between items-center">
+                        <span class="text-sm font-medium text-gray-500">公网 IP</span>
+                        <span class="text-sm font-mono text-[#1C1C1E]">{{ item.public_ip }}</span>
+                    </div>
+                    <div v-if="item.stopped_mode && (item.instanceStatus === 'Stopped' || item.instanceStatus === 'Stopping')"
+                        class="flex justify-between items-center">
+                        <span class="text-sm font-medium text-gray-500">停机模式</span>
+                        <span class="text-xs font-mono px-2 py-0.5 rounded-md"
+                            :class="item.stopped_mode === 'StopCharging' ? 'bg-green-50 text-green-600' : 'bg-gray-100 text-gray-500'">
+                            {{ item.stopped_mode === 'StopCharging' ? '节省停机' : item.stopped_mode }}
+                        </span>
+                    </div>
                     <div v-if="isAdmin && item.cost && item.cost.enabled" class="flex justify-between items-center">
                         <span class="text-sm font-medium text-gray-500">本月费用</span>
                         <span v-if="!item.cost.error" class="text-xs font-medium">
@@ -221,7 +233,7 @@
                     </div>
                     <div class="flex justify-between items-center">
                         <span class="text-xs font-medium text-gray-400">当前阈值</span>
-                        <span class="text-xs font-medium text-gray-400">{{ item.threshold }}%</span>
+                        <span class="text-xs font-medium text-gray-400">{{ item.thresholdLabel || item.threshold + '%' }}</span>
                     </div>
 
                     <!-- 新增：手工控制区域 (仅登录用户可见，且仅在 运行中/已停止 状态下显示) -->
@@ -546,6 +558,43 @@
                                         class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5">
                                     </div>
                                 </div>
+                            </div>
+
+                            <div class="flex items-center justify-between pt-2">
+                                <div class="flex items-center gap-1">
+                                    <label class="text-xs font-medium text-gray-500 ml-2">每日报告</label>
+                                    <div class="group relative flex items-center">
+                                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
+                                            stroke-width="1.5" stroke="currentColor"
+                                            class="w-3.5 h-3.5 text-gray-400 cursor-help hover:text-gray-600 transition-colors">
+                                            <path stroke-linecap="round" stroke-linejoin="round"
+                                                d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
+                                        </svg>
+                                        <div
+                                            class="tooltip-content absolute bottom-full mb-2 w-64 md:w-72 p-4 bg-[#1C1C1E]/95 backdrop-blur-md text-white text-xs rounded-2xl shadow-[0_8px_30px_rgba(0,0,0,0.3)] z-50 border border-gray-700 pointer-events-none text-left leading-relaxed">
+                                            <p class="text-gray-300">每天固定时间推送一次全账号汇总：额度/使用率/剩余/状态/公网
+                                                IP/费用。走「通知配置」里已启用的渠道，当天只发一次。</p>
+                                            <div
+                                                class="absolute top-full left-10 md:left-1/2 md:-translate-x-1/2 -mt-2 border-8 border-transparent border-t-[#1C1C1E]/95">
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="relative inline-block w-10 mr-2">
+                                    <input type="checkbox" v-model="config.daily_report_enabled" id="toggle-daily-report"
+                                        class="peer sr-only" />
+                                    <label for="toggle-daily-report"
+                                        class="block overflow-hidden h-5 w-10 rounded-full bg-gray-300 cursor-pointer transition-colors peer-checked:bg-[#1C1C1E]"></label>
+                                    <div
+                                        class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5">
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div v-if="config.daily_report_enabled" class="flex items-center justify-between pt-2 animate-fade-in">
+                                <label class="text-xs font-medium text-gray-500 ml-2">报告时间 (北京时间)</label>
+                                <input type="time" v-model="config.daily_report_time"
+                                    class="bg-white/80 border border-gray-200 rounded-lg px-3 py-1 text-sm mr-2">
                             </div>
 
                             <div class="flex items-center justify-between pt-2">
@@ -891,7 +940,7 @@
                                                 class="absolute left-0 right-0 top-full mt-2 bg-white/90 backdrop-blur-md border border-gray-200 rounded-xl shadow-xl z-50 max-h-60 overflow-y-auto no-scrollbar">
                                                 <ul>
                                                     <li v-for="region in aliyunRegions.filter(r => !acc.regionId || r.id.toLowerCase().includes(acc.regionId.toLowerCase()) || r.name.includes(acc.regionId))"
-                                                        @click="acc.regionId = region.id; regionSearchFocus = -1"
+                                                        @click="pickRegion(acc, region)"
                                                         class="px-4 py-2 text-xs hover:bg-gray-100 cursor-pointer border-b border-gray-100/50 last:border-0 flex justify-between items-center group">
                                                         <span class="font-medium text-gray-800">{{ region.name }}</span>
                                                         <span
@@ -927,6 +976,22 @@
                                                 class="text-gray-400">(可选)</span></label>
                                         <input v-model="acc.remark" placeholder="为该实例添加备注说明"
                                             class="w-full glass-input rounded-xl px-4 py-2 text-sm">
+                                    </div>
+                                    <div class="space-y-1">
+                                        <label class="text-xs font-medium text-gray-500 ml-2">流量阈值 (GB)
+                                            <span class="text-gray-400">(0 = 按全局百分比)</span></label>
+                                        <input v-model.number="acc.thresholdGb" type="number" min="0" step="0.1"
+                                            :placeholder="'默认按地域额度 ' + (acc.poolDefaultGb || 200) + ' GB'"
+                                            class="w-full glass-input rounded-xl px-4 py-2 text-sm">
+                                    </div>
+                                    <div class="space-y-1">
+                                        <label class="text-xs font-medium text-gray-500 ml-2">停机模式</label>
+                                        <select v-model="acc.stopMode"
+                                            class="w-full glass-input rounded-xl px-4 py-2 text-sm appearance-none cursor-pointer">
+                                            <option value="">跟随全局设置</option>
+                                            <option value="StopCharging">节省停机 (StopCharging)</option>
+                                            <option value="Stop">普通停机 (Stop)</option>
+                                        </select>
                                     </div>
                                 </div>
 
@@ -1161,6 +1226,8 @@
                 const setupData = ref({
                     admin_password: '',
                     traffic_threshold: 95,
+                    daily_report_enabled: false,
+                    daily_report_time: '23:58',
                     shutdown_mode: 'KeepCharging',
                     threshold_action: 'stop_and_notify',
                     keep_alive: false,
@@ -1545,6 +1612,11 @@
                             if (typeof acc.maxTraffic === 'undefined') acc.maxTraffic = 200;
                             if (typeof acc.remark === 'undefined') acc.remark = '';
                             if (typeof acc.siteType === 'undefined') acc.siteType = 'china';
+                            if (typeof acc.thresholdGb === 'undefined') acc.thresholdGb = 0;
+                            if (typeof acc.stopMode === 'undefined') acc.stopMode = '';
+                            if (typeof acc.publicIp === 'undefined') acc.publicIp = '';
+                            if (typeof acc.stoppedMode === 'undefined') acc.stoppedMode = '';
+                            if (typeof acc.poolDefaultGb === 'undefined') acc.poolDefaultGb = 200;
                             // acc.id 由后端回传，原样保留用于保存时的行匹配；老版本无 id 时为 undefined
                         });
 
@@ -1569,6 +1641,8 @@
                         }
 
                         if (typeof data.enable_billing === 'undefined') data.enable_billing = false;
+                        if (typeof data.daily_report_enabled === 'undefined') data.daily_report_enabled = false;
+                        if (!data.daily_report_time) data.daily_report_time = '23:58';
 
                         config.value = data;
                     } catch (e) { console.error(e); }
@@ -1697,10 +1771,19 @@
                     } catch (e) { alert('发送请求失败'); } finally { testingBark.value = false; }
                 };
 
+                // 选地域时同步该地域的免费额度：国内 20 GB / 海外 200 GB。
+                // 只在用户没改过 maxTraffic（仍是默认 200）时覆盖，避免手填值被吞。
+                const pickRegion = (acc, region) => {
+                    acc.regionId = region.id;
+                    regionSearchFocus.value = -1;
+                    acc.poolDefaultGb = region.id.startsWith('cn-') && !region.id.startsWith('cn-hongkong') ? 20 : 200;
+                    if (!acc.maxTraffic || acc.maxTraffic === 200) acc.maxTraffic = acc.poolDefaultGb;
+                };
+
                 const addAccount = () => {
                     if (!config.value.Accounts) config.value.Accounts = [];
                     // 不带 id：新增账号由后端 INSERT
-                    config.value.Accounts.push({ AccessKeyId: '', AccessKeySecret: '', maxTraffic: 200, regionId: '', instanceId: '', remark: '', siteType: 'china', schedule: { enabled: false, startTime: '', stopTime: '' } });
+                    config.value.Accounts.push({ AccessKeyId: '', AccessKeySecret: '', maxTraffic: 200, regionId: '', instanceId: '', remark: '', siteType: 'china', thresholdGb: 0, stopMode: '', schedule: { enabled: false, startTime: '', stopTime: '' } });
                 };
 
                 const removeAccount = (index) => { if (confirm('确定删除该账号配置？')) config.value.Accounts.splice(index, 1); };
@@ -1724,7 +1807,7 @@
                     showChartModal, chartLoading, chartMode, currentChartAccount, openChart, closeChart, switchChartMode, isChartEmpty,
                     isOperatingMap,
                     toggleInstance,
-                    toggleAdmin, performLogin, saveConfig, sendTestEmail, sendingEmail, addAccount, removeAccount, getInstanceStatusColor, performSetup, refreshSingle, fetchLogs,
+                    toggleAdmin, performLogin, saveConfig, sendTestEmail, sendingEmail, addAccount, removeAccount, pickRegion, getInstanceStatusColor, performSetup, refreshSingle, fetchLogs,
                     currentLogTab, clearLogs, logAutoRefresh,
                     currentNotifyTab, testingTelegram, testingWebhook, sendTestTelegram, sendTestWebhook, testingBark, sendTestBark,
                     copyApiKey, regenerateApiKey

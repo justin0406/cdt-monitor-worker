@@ -2,7 +2,8 @@
  * D1 数据访问层 — 对应原版 Database.php + ConfigManager.php
  */
 import type { Account } from './aliyun';
-import { normalizeHHMM } from './time';
+import { normalizeHHMM } from './time.ts';
+import { poolQuotaGb } from './traffic.ts';
 
 export interface Prepared {
   bind(...args: any[]): Prepared;
@@ -39,7 +40,11 @@ const SCHEMA_STATEMENTS = [
     updated_at INTEGER DEFAULT 0,
     last_keep_alive_at INTEGER DEFAULT 0,
     remark TEXT DEFAULT '',
-    site_type TEXT DEFAULT 'china'
+    site_type TEXT DEFAULT 'china',
+    threshold_gb REAL DEFAULT 0,
+    stop_mode TEXT DEFAULT '',
+    stopped_mode TEXT DEFAULT '',
+    public_ip TEXT DEFAULT ''
   )`,
   `CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,7 +89,13 @@ const SCHEMA_STATEMENTS = [
 ];
 
 export class Store {
-  constructor(public db: Db) {}
+  // 显式字段而非构造函数参数属性：node --experimental-strip-types 不支持参数属性，
+  // 而 store 的 SQL 契约需要能脱离 Workers 运行时单测（见 test/store-sync.test.mjs）
+  db: Db;
+
+  constructor(db: Db) {
+    this.db = db;
+  }
 
   /** 幂等建表（isolate 级缓存，成功后才标记，失败下次请求自动重试） */
   async ensureSchema(): Promise<void> {
@@ -101,7 +112,25 @@ export class Store {
     for (const sql of SCHEMA_STATEMENTS) {
       await this.db.prepare(sql).run();
     }
+    // 老库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+    // 缺列会让 syncAccounts 的 INSERT 直接报错（整轮配置保存失败）
+    await this.ensureColumns('accounts', {
+      threshold_gb: 'REAL DEFAULT 0',
+      stop_mode: "TEXT DEFAULT ''",
+      stopped_mode: "TEXT DEFAULT ''",
+      public_ip: "TEXT DEFAULT ''",
+    });
     g.__CDT_SCHEMA_READY__ = true;
+  }
+
+  /** 幂等补列：PRAGMA 读现有列，只 ALTER 缺的那些（SQLite 不支持 ADD COLUMN IF NOT EXISTS） */
+  private async ensureColumns(table: string, columns: Record<string, string>): Promise<void> {
+    const info = await this.db.prepare(`PRAGMA table_info(${table})`).all<any>();
+    const existing = new Set((info?.results || []).map((c: any) => String(c.name)));
+    for (const [name, decl] of Object.entries(columns)) {
+      if (existing.has(name)) continue;
+      await this.db.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`).run();
+    }
   }
 
   // ============ settings ============
@@ -195,6 +224,10 @@ export class Store {
       traffic_used: Number(r.traffic_used) || 0,
       updated_at: Number(r.updated_at) || 0,
       last_keep_alive_at: Number(r.last_keep_alive_at) || 0,
+      threshold_gb: Number(r.threshold_gb) || 0,
+      stop_mode: r.stop_mode || '',
+      stopped_mode: r.stopped_mode || '',
+      public_ip: r.public_ip || '',
     }));
   }
 
@@ -208,6 +241,10 @@ export class Store {
       traffic_used: Number(row.traffic_used) || 0,
       updated_at: Number(row.updated_at) || 0,
       last_keep_alive_at: Number(row.last_keep_alive_at) || 0,
+      threshold_gb: Number(row.threshold_gb) || 0,
+      stop_mode: row.stop_mode || '',
+      stopped_mode: row.stopped_mode || '',
+      public_ip: row.public_ip || '',
     };
   }
 
@@ -228,11 +265,13 @@ export class Store {
 
     for (const acc of newAccounts) {
       const compositeKey = `${acc.AccessKeyId}|${acc.regionId}|${acc.instanceId || ''}`;
+      // 额度缺省按地域给（国内 20 / 海外 200）：让「只填 AK+实例」也能直接算百分比
+      const maxTraffic = Number(acc.maxTraffic) || poolQuotaGb(acc.regionId);
       const params = [
         acc.AccessKeySecret,
         acc.regionId,
         acc.instanceId || '',
-        acc.maxTraffic,
+        maxTraffic,
         acc.schedule?.enabled ? 1 : 0,
         // 落库前规范化成两位 HH:mm：API 直连可能传 "9:00"，字符串窗口比较
         // 曾因此把窗口反转；非法值存空串（窗口视为未配置）
@@ -240,6 +279,9 @@ export class Store {
         normalizeHHMM(acc.schedule?.stopTime),
         acc.remark || '',
         acc.siteType || 'china',
+        // 实例级策略：阈值 0 = 用全局百分比；停机模式空 = 用全局 shutdown_mode
+        Number(acc.thresholdGb) > 0 ? Number(acc.thresholdGb) : 0,
+        acc.stopMode === 'Stop' || acc.stopMode === 'StopCharging' ? acc.stopMode : '',
       ];
       // 1) 优先按 id；2) 缺 id 或 id 已失效时回落复合键；3) 同一行不能被两条配置重复占用
       let existingId: number | undefined = acc.id != null ? Number(acc.id) : undefined;
@@ -254,7 +296,7 @@ export class Store {
           this.db
             .prepare(
               `UPDATE accounts SET access_key_id=?, access_key_secret=?, region_id=?, instance_id=?, max_traffic=?,
-               schedule_enabled=?, start_time=?, stop_time=?, remark=?, site_type=? WHERE id=?`,
+               schedule_enabled=?, start_time=?, stop_time=?, remark=?, site_type=?, threshold_gb=?, stop_mode=? WHERE id=?`,
             )
             .bind(acc.AccessKeyId, ...params, existingId),
         );
@@ -263,8 +305,9 @@ export class Store {
           this.db
             .prepare(
               `INSERT INTO accounts (access_key_id, access_key_secret, region_id, instance_id, max_traffic,
-               schedule_enabled, start_time, stop_time, remark, site_type, traffic_used, instance_status, updated_at, last_keep_alive_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Unknown', 0, 0)`,
+               schedule_enabled, start_time, stop_time, remark, site_type, threshold_gb, stop_mode,
+               traffic_used, instance_status, updated_at, last_keep_alive_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Unknown', 0, 0)`,
             )
             .bind(acc.AccessKeyId, ...params),
         );
@@ -280,11 +323,28 @@ export class Store {
     if (stmts.length) await this.db.batch(stmts);
   }
 
-  async updateAccountStatus(id: number, traffic: number, status: string, updatedAt: number): Promise<void> {
-    await this.db
-      .prepare('UPDATE accounts SET traffic_used=?, instance_status=?, updated_at=? WHERE id=?')
-      .bind(traffic, status, updatedAt, id)
-      .run();
+  /** 写回采集读数。stoppedMode/publicIp 传 undefined 表示「本轮没读到」，保持原值不动，
+   *  否则一次瞬态失败会把上一条真实读数清空。 */
+  async updateAccountStatus(
+    id: number,
+    traffic: number,
+    status: string,
+    updatedAt: number,
+    stoppedMode?: string,
+    publicIp?: string,
+  ): Promise<void> {
+    const sets = ['traffic_used=?', 'instance_status=?', 'updated_at=?'];
+    const args: any[] = [traffic, status, updatedAt];
+    if (stoppedMode !== undefined) {
+      sets.push('stopped_mode=?');
+      args.push(stoppedMode);
+    }
+    if (publicIp !== undefined) {
+      sets.push('public_ip=?');
+      args.push(publicIp);
+    }
+    args.push(id);
+    await this.db.prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE id=?`).bind(...args).run();
   }
 
   async updateLastKeepAlive(id: number, t: number): Promise<void> {

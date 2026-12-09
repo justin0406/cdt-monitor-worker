@@ -5,6 +5,7 @@
  */
 
 import { fmtTime } from './store';
+import type { Account } from './aliyun';
 
 export type NotifyConfig = Record<string, string>;
 
@@ -432,17 +433,77 @@ export class Notifier {
     return this.dispatch(title, `您的实例已执行${actionType}操作`, details, 'info', textMsg, account.access_key_id);
   }
 
-  async sendTrafficWarning(accessKeyId: string, traffic: number, percentage: number, statusText: string, threshold: number): Promise<true | string> {
+  async sendTrafficWarning(
+    accessKeyId: string,
+    traffic: number,
+    percentage: number,
+    statusText: string,
+    threshold: number,
+    /** 实例级绝对阈值时传 "10 GB"，覆盖默认的百分比文案 */
+    thresholdLabel?: string,
+  ): Promise<true | string> {
     const title = '流量告警 - ' + statusText;
+    const limitText = thresholdLabel || `${threshold}%`;
     const details = [
       { label: '账号 ID', value: String(accessKeyId).slice(0, 7) + '***' },
       { label: '当前流量', value: `${traffic} GB` },
       { label: '使用率', value: `${percentage}%`, highlight: true },
-      { label: '设定阈值', value: `${threshold}%` },
+      { label: '设定阈值', value: limitText },
       { label: '当前状态', value: statusText },
     ];
-    const textMsg = `【CDT Monitor】${title}\n账号 ID: ${String(accessKeyId).slice(0, 7)}***\n当前流量: ${traffic} GB\n使用率: ${percentage}%\n设定阈值: ${threshold}%\n当前状态: ${statusText}`;
+    const textMsg = `【CDT Monitor】${title}\n账号 ID: ${String(accessKeyId).slice(0, 7)}***\n当前流量: ${traffic} GB\n使用率: ${percentage}%\n设定阈值: ${limitText}\n当前状态: ${statusText}`;
     return this.dispatch(title, '检测到流量异常或达到阈值', details, 'warning', textMsg, accessKeyId);
+  }
+
+  /** 每日报告（对应 mgmt daily_report）：每台一行，含额度/使用率/状态/IP/费用。
+   *  使用率 <60 🟢、<90 🟡、否则 🔴；超阈值行高亮。 */
+  async sendDailyReport(
+    accounts: Account[],
+    opts: {
+      threshold: number;
+      billingEnabled: boolean;
+      readBilling: (account: Account) => Promise<any>;
+    },
+  ): Promise<true | string> {
+    const rows: string[] = [];
+    const details: any[] = [];
+    let overCount = 0;
+
+    for (const account of accounts) {
+      const masked = String(account.access_key_id).slice(0, 7) + '***';
+      const name = account.remark || masked;
+      const thresholdGb = Number(account.threshold_gb) || 0;
+      const quota = Number(account.max_traffic) || 0;
+      const traffic = Number(account.traffic_used) || 0;
+      const percent = quota > 0 ? Math.round((traffic / quota) * 1000) / 10 : 0;
+      const over = thresholdGb > 0 ? traffic >= thresholdGb : percent >= opts.threshold;
+      const limitText = thresholdGb > 0 ? `${thresholdGb} GB` : `${opts.threshold}%`;
+      if (over) overCount++;
+
+      const icon = percent >= 90 ? '🔴' : percent >= 60 ? '🟡' : '🟢';
+      const remain = Math.max(0, Math.round((quota - traffic) * 100) / 100);
+      const status = account.instance_status || 'Unknown';
+      const ip = account.public_ip || '无公网IP';
+
+      let line = `${icon} ${name} · ${account.region_id || '-'} · ${traffic.toFixed(2)}/${quota} GB (${percent}%) · 剩余 ${remain} GB · 阈值 ${limitText} · ${status} · ${ip}`;
+      if (opts.billingEnabled) {
+        const cost = await opts.readBilling(account).catch(() => null);
+        if (cost && (cost.monthly_cost !== null || cost.balance !== null)) {
+          const symbol = cost.currency === 'USD' ? '$' : '¥';
+          const parts: string[] = [];
+          if (cost.monthly_cost !== null) parts.push(`本月 ${symbol}${cost.monthly_cost}`);
+          if (cost.balance !== null) parts.push(`余额 ${symbol}${cost.balance}`);
+          line += ` · ${parts.join(' / ')}`;
+        }
+      }
+      rows.push(line);
+      details.push({ label: name, value: line.replace(`${icon} `, ''), highlight: over });
+    }
+
+    const title = '每日报告';
+    const summary = `共 ${accounts.length} 台实例，超阈值 ${overCount} 台`;
+    const textMsg = `【CDT Monitor】${title} (${nowText()})\n${summary}\n\n${rows.join('\n')}`;
+    return this.dispatch(title, summary, details, overCount > 0 ? 'warning' : 'info', textMsg, '');
   }
 
   async sendTestEmail(to: string): Promise<true | string> {

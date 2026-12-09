@@ -1,3 +1,5 @@
+import { sumPoolTraffic, trafficDetails } from './traffic';
+
 /**
  * 阿里云 RPC 风格 OpenAPI 客户端 (Workers 版)
  * 对应原版 AliyunService.php，使用标准 RPC 签名 V1 (HMAC-SHA1)
@@ -19,6 +21,23 @@ export interface Account {
   last_keep_alive_at: number;
   remark: string;
   site_type: string;
+  /** 实例级流量阈值（GB，0=回落到全局百分比阈值） */
+  threshold_gb: number;
+  /** 实例级停机模式（''=回落到全局 shutdown_mode） */
+  stop_mode: string;
+  /** 上次读到的真实停机模式（StopCharging / Stop / KeepCharging） */
+  stopped_mode: string;
+  /** 上次读到的公网 IP（空=无公网 IP） */
+  public_ip: string;
+}
+
+/** 一次 DescribeInstances 取全的读数 */
+export interface InstanceInfo {
+  status: string;
+  /** 真实停机模式：StopCharging / Stop / KeepCharging；Running 时可能为空 */
+  stoppedMode: string;
+  publicIp: string;
+  regionId: string;
 }
 
 export interface RpcRequest {
@@ -154,97 +173,155 @@ export class AliyunClient {
     });
   }
 
-  private isOverseas(regionId: string): boolean {
-    // 空值按"国内"处理：未填 region 时不应把国内流量算进海外口径
-    if (!regionId) return false;
-    return !(regionId.startsWith('cn-') && regionId !== 'cn-hongkong');
+  /** 瞬态失败判定：5xx / 429 / 流控 / 超时 / 网络中断，用于「失败后回查真实状态」 */
+  private isTransient(e: any): boolean {
+    const status = Number(e?.statusCode) || 0;
+    if (status === 429 || (status >= 500 && status < 600)) return true;
+    const text = `${e?.Code || e?.code || ''} ${e?.name || ''} ${e?.message || ''}`;
+    return /throttl|serviceunavailable|internalerror|timeout|timed out|aborted|abort|network|fetch failed|socket/i.test(
+      text,
+    );
   }
 
-  /** 获取 CDT 流量 (GB)。国内/海外流量按目标实例区域属性过滤 */
-  async getTraffic(account: Account): Promise<number> {
-    const result = await this.rpc(
-      {
-        product: 'CDT',
-        version: '2021-08-13',
-        action: 'ListCdtInternetTraffic',
-        host: 'cdt.aliyuncs.com',
-        regionId: 'cn-hongkong',
-        // CDT 偶发返回空 TrafficDetails（上游 ad152f04 确认为瞬态响应），
-        // 不能当作 0 GB 记账，否则面板与统计会被假 0 覆盖；重试后通常可恢复
-        validate: (json) =>
-          this.trafficDetails(json).length ? null : 'CDT 接口返回空 TrafficDetails (瞬态,已重试)',
-      },
-      account.access_key_id,
-      account.access_key_secret,
-    );
+  /** 获取 CDT 流量 (GB)。
+   *  返回 null = 读数不可用（地域缺失 / 空明细 / 分页未取全），调用方不能当 0 记账。
+   *  口径：同流量池（国内 / 海外）跨地域合并，见 traffic.ts。 */
+  async getTraffic(account: Account): Promise<number | null> {
+    // 分不清流量池就不要相加：原版这里按「非 cn- 即海外」过滤，缺 region 时会把
+    // 全部地域混成一个池，面板上的数字看着正常、实际是错账
+    if (!String(account.region_id || '').trim()) return null;
 
-    const isTargetOverseas = this.isOverseas(account.region_id);
-    let total = 0;
-    for (const d of this.trafficDetails(result)) {
-      const region = d.BusinessRegionId || '';
-      if (this.isOverseas(region) === isTargetOverseas) {
-        total += Number(d.Traffic || 0);
+    const details: any[] = [];
+    let token: string | undefined;
+    let complete = false;
+    // 明细按地域拆分，单页大小不定；一个账号的全部地域 5 页足够覆盖
+    for (let page = 0; page < 5; page++) {
+      const query: Record<string, string | number> = {};
+      if (token) query.NextToken = token;
+      const result = await this.rpc(
+        {
+          product: 'CDT',
+          version: '2021-08-13',
+          action: 'ListCdtInternetTraffic',
+          host: 'cdt.aliyuncs.com',
+          regionId: 'cn-hongkong',
+          query,
+          // 首屏空明细是已知瞬态（上游 ad152f04）：当作空读数会让面板被假 0 覆盖
+          validate:
+            page === 0
+              ? (json) => (trafficDetails(json).length ? null : 'CDT 接口返回空 TrafficDetails (瞬态,已重试)')
+              : undefined,
+        },
+        account.access_key_id,
+        account.access_key_secret,
+      );
+      details.push(...trafficDetails(result));
+      token = result?.NextToken || result?.Data?.NextToken || undefined;
+      if (!token) {
+        complete = true;
+        break;
       }
     }
-    return total / (1024 * 1024 * 1024);
+
+    return sumPoolTraffic(details, account.region_id, complete);
   }
 
-  /** CDT 流量明细：可能位于顶层 TrafficDetails 或 Data.TrafficDetails 下，
-   *  单条记录可能是对象而非数组（对齐上游 hasTrafficDetails 的兼容逻辑） */
-  private trafficDetails(result: any): any[] {
-    const norm = (v: any): any[] => (Array.isArray(v) ? v : v && typeof v === 'object' ? [v] : []);
-    const top = norm(result?.TrafficDetails);
-    if (top.length) return top;
-    return norm(result?.Data?.TrafficDetails);
-  }
-
-  /** 获取 ECS 实例状态 */
-  async getInstanceStatus(account: Account): Promise<string> {
-    const query: Record<string, string | number> = { RegionId: account.region_id };
-    if (account.instance_id) query.InstanceId = account.instance_id;
+  /** 一次调用取全读数：状态 + 真实停机模式 + 公网 IP + 地域。
+   *  原版用 DescribeInstanceStatus，拿不到 StoppedMode 与 IP；改 DescribeInstances。 */
+  async getInstance(account: Account): Promise<InstanceInfo> {
+    const region = String(account.region_id || '').trim();
+    if (!account.instance_id) throw new Error('未配置 Instance ID');
+    if (!region) throw new Error('未配置 Region ID');
 
     const result = await this.rpc(
       {
         product: 'Ecs',
         version: '2014-05-26',
-        action: 'DescribeInstanceStatus',
-        host: `ecs.${account.region_id}.aliyuncs.com`,
-        regionId: account.region_id,
-        query,
+        action: 'DescribeInstances',
+        host: `ecs.${region}.aliyuncs.com`,
+        regionId: region,
+        query: { RegionId: region, InstanceIds: JSON.stringify([account.instance_id]) },
       },
       account.access_key_id,
       account.access_key_secret,
     );
 
-    const status = result.InstanceStatuses?.InstanceStatus?.[0]?.Status;
-    if (!status) throw new Error('API 响应未找到实例状态 (请检查 Instance ID)');
-    return status;
+    const instance = result?.Instances?.Instance?.[0];
+    if (!instance) throw new Error('API 响应未找到实例 (请检查 Instance ID 与地域)');
+    return {
+      status: String(instance.Status || 'Unknown'),
+      stoppedMode: String(instance.StoppedMode || ''),
+      publicIp: String(instance.PublicIpAddress?.IpAddress?.[0] || ''),
+      regionId: String(instance.RegionId || region),
+    };
   }
 
-  /** 控制实例开关机 */
-  async controlInstance(account: Account, action: 'start' | 'stop', shutdownMode = 'KeepCharging'): Promise<boolean> {
+  /** 关机，返回实际生效的停机模式（对应 mgmt stop_instance）。
+   *  1) 瞬态失败先回查：已在 Stopped/Stopping 视为成功，避免把成功的关机记成失败
+   *  2) 节省停机在该实例不可用（Not-applicable）且允许回退时，退成普通停机再试
+   *  返回实际模式，调用方据此写日志与状态，而不是回写「我请求的模式」 */
+  async stopInstance(account: Account, mode = 'KeepCharging', fallback = false): Promise<string> {
     if (!account.instance_id) throw new Error('未配置 Instance ID');
+    try {
+      await this.callStop(account, mode);
+      return mode;
+    } catch (e: any) {
+      if (this.isTransient(e)) {
+        const info = await this.getInstance(account).catch(() => null);
+        if (info && (info.status === 'Stopped' || info.status === 'Stopping')) return mode;
+      }
+      if (fallback && mode !== 'Stop') {
+        await this.callStop(account, 'Stop');
+        return 'Stop';
+      }
+      throw e;
+    }
+  }
 
-    const query: Record<string, string | number> = {
-      RegionId: account.region_id,
-      InstanceId: account.instance_id,
-    };
-    if (action === 'stop') query.StoppedMode = shutdownMode;
-
+  private async callStop(account: Account, mode: string): Promise<void> {
     await this.rpc(
       {
         product: 'Ecs',
         version: '2014-05-26',
-        action: action === 'stop' ? 'StopInstance' : 'StartInstance',
+        action: 'StopInstance',
         host: `ecs.${account.region_id}.aliyuncs.com`,
         regionId: account.region_id,
-        query,
+        query: {
+          RegionId: account.region_id,
+          InstanceId: account.instance_id,
+          StoppedMode: mode,
+        },
         timeout: 15000,
       },
       account.access_key_id,
       account.access_key_secret,
     );
-    return true;
+  }
+
+  /** 开机；瞬态失败回查 Running/Starting 视为成功 */
+  async startInstance(account: Account): Promise<void> {
+    if (!account.instance_id) throw new Error('未配置 Instance ID');
+    try {
+      await this.rpc(
+        {
+          product: 'Ecs',
+          version: '2014-05-26',
+          action: 'StartInstance',
+          host: `ecs.${account.region_id}.aliyuncs.com`,
+          regionId: account.region_id,
+          query: { RegionId: account.region_id, InstanceId: account.instance_id },
+          timeout: 15000,
+        },
+        account.access_key_id,
+        account.access_key_secret,
+      );
+    } catch (e: any) {
+      if (this.isTransient(e)) {
+        const info = await this.getInstance(account).catch(() => null);
+        if (info && (info.status === 'Running' || info.status === 'Starting')) return;
+      }
+      throw e;
+    }
   }
 
   private getBssEndpoint(siteType: string): { regionId: string; host: string } {

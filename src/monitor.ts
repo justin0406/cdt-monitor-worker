@@ -1,7 +1,7 @@
 /**
  * 核心监控逻辑 — 对应原版 AliyunTrafficCheck.php
  */
-import type { Account } from './aliyun';
+import type { Account, InstanceInfo } from './aliyun';
 import { AliyunClient } from './aliyun';
 import type { Keystore } from './keystore';
 import { Store, shanghaiTimeStr, shanghaiHourMinute, shanghaiMonth, shanghaiHM, shanghaiDate, fmtTime } from './store';
@@ -65,7 +65,8 @@ export class Monitor {
     }
   }
 
-  private async safeGetTraffic(account: Account): Promise<number> {
+  /** 返回 null = 读数不可用（缺 region / 空明细 / 分页未取全），调用方不能当 0 写库 */
+  private async safeGetTraffic(account: Account): Promise<number | null> {
     try {
       return await this.client.getTraffic(account);
     } catch (e: any) {
@@ -74,25 +75,40 @@ export class Monitor {
       else if (/超时|timeout|abort/i.test(msg)) await this.store.addLog('error', '流量查询失败: 阿里云接口超时');
       else if (/TrafficDetails/i.test(msg)) await this.store.addLog('error', '流量查询失败: CDT 返回空流量明细 (已重试)');
       else await this.store.addLog('error', '流量查询失败: 系统未知错误');
-      return -1;
+      return null;
     }
   }
 
-  private async safeGetInstanceStatus(account: Account): Promise<string> {
+  /** 一次 DescribeInstances 取状态 + 真实停机模式 + 公网 IP；失败返回 null */
+  private async safeGetInstance(account: Account): Promise<InstanceInfo | null> {
     try {
-      return await this.client.getInstanceStatus(account);
+      return await this.client.getInstance(account);
     } catch (e: any) {
-      if (e?.Code) await this.store.addLog('error', `实例状态查询配置错误: 鉴权失败`);
-      return 'Unknown';
+      await this.store.addLog(
+        'error',
+        `实例读数查询失败 [${String(account.access_key_id).slice(0, 7)}***]: ${e?.Code ? '鉴权失败或配置错误' : e?.message || '无法连接API'}`,
+      );
+      return null;
     }
   }
 
-  private async safeControlInstance(account: Account, action: 'start' | 'stop', shutdownMode = 'KeepCharging'): Promise<boolean> {
+  private async safeStart(account: Account): Promise<boolean> {
     try {
-      return await this.client.controlInstance(account, action, shutdownMode);
+      await this.client.startInstance(account);
+      return true;
     } catch (e: any) {
-      await this.store.addLog('error', `实例操作失败 [${action}]: ${e?.Code ? '权限不足或配置错误' : e?.message || '无法连接API'}`);
+      await this.store.addLog('error', `实例操作失败 [start]: ${e?.Code ? '权限不足或配置错误' : e?.message || '无法连接API'}`);
       return false;
+    }
+  }
+
+  /** 关机；返回实际生效的停机模式（可能是回退后的 Stop），失败返回 null */
+  private async safeStop(account: Account, mode: string, fallback = false): Promise<string | null> {
+    try {
+      return await this.client.stopInstance(account, mode, fallback);
+    } catch (e: any) {
+      await this.store.addLog('error', `实例操作失败 [stop]: ${e?.Code ? '权限不足或配置错误' : e?.message || '无法连接API'}`);
+      return null;
     }
   }
 
@@ -178,7 +194,48 @@ export class Monitor {
     }
 
     await this.store.updateLastRunTime(currentTime);
+    const reportLine = await this.maybeDailyReport(settings, notifier, currentTime, ctx.minutesNow).catch((e: any) => {
+      console.error('[monitor] daily report failed:', e?.message || e);
+      return '';
+    });
+    if (reportLine) logs.push(reportLine);
     return logs.join('\n');
+  }
+
+  /** 每日报告：到点当天只发一次，按日期去重（对应 mgmt _maybe_daily_report）。
+   *  与定时开关机共用 30 分钟补跑窗口，cron 漏跑一两次也能补发。 */
+  private async maybeDailyReport(
+    settings: Record<string, string>,
+    notifier: Notifier,
+    currentTime: number,
+    minutesNow: number,
+  ): Promise<string> {
+    if (settings['daily_report_enabled'] !== '1') return '';
+    const target = parseHHMM(settings['daily_report_time'] || '23:58');
+    if (target < 0) return '';
+    const diff = (minutesNow - target + 1440) % 1440;
+    if (diff >= SCHEDULE_CATCHUP_MINUTES) return '';
+    // 跨零点补发时归属前一天（与计划任务同一套日期归属逻辑）
+    const dayOffset = minutesNow < target ? -1 : 0;
+    const dateKey = shanghaiDate(currentTime + dayOffset * 86400);
+    // 只存「最后一次发送的日期」而不是每天一个键，否则 settings 表一年长 365 行
+    const sentKey = 'daily_report_last';
+    if (settings[sentKey] === dateKey) return '';
+
+    const accounts = await Promise.all((await this.store.getAccounts()).map((a) => this.keys.decryptAccount(a)));
+    const billingCycle = shanghaiMonth();
+    const result = await notifier.sendDailyReport(accounts, {
+      threshold: parseInt(settings['traffic_threshold'] || '95', 10) || 95,
+      billingEnabled: settings['enable_billing'] === '1',
+      readBilling: (account) => this.readBilling(account, billingCycle),
+    });
+
+    // 先标记再落日志：发送失败也不重试，避免每 30 分钟一轮把渠道打爆
+    settings[sentKey] = dateKey;
+    await this.store.saveSetting(sentKey, dateKey);
+    await this.store.addLog('info', `每日报告已生成 (${dateKey})`);
+    await this.logNotificationResult(result, 'daily_report');
+    return `每日报告: ${dateKey} ${result === true ? '已发送' : '部分渠道失败'}`;
   }
 
   /** 单账号一轮处理（定时 → 采集 → 熔断 → 保活 → 账单预热） */
@@ -197,6 +254,10 @@ export class Monitor {
       lastHeartbeat,
       minutesNow,
     } = ctx;
+    // 实例级策略：threshold_gb>0 用绝对 GB（多机共池时更准），否则回落全局百分比；
+    // stop_mode 空则回落全局 shutdown_mode
+    const thresholdGb = Number(account.threshold_gb) || 0;
+    const stopMode = String(account.stop_mode || '').trim() || shutdownMode;
     {
       const logPrefix = `[${account.access_key_id}]`;
       const actions: string[] = [];
@@ -204,6 +265,8 @@ export class Monitor {
       let statusTransformed = false;
       let traffic = account.traffic_used;
       let status = account.instance_status || 'Unknown';
+      let stoppedMode = account.stopped_mode || '';
+      let publicIp = account.public_ip || '';
       let apiStatusLog = '';
       let lastUpdate = account.updated_at || 0;
 
@@ -224,7 +287,7 @@ export class Monitor {
       if (account.schedule_enabled == 1) {
         const startPlan = account.start_time ? planWindow(account.start_time) : { inWindow: false, key: '' };
         if (startPlan.inWindow && settings[`sched_start_${account.id}`] !== startPlan.key) {
-          if (await this.safeControlInstance(account, 'start')) {
+          if (await this.safeStart(account)) {
             actions.push('定时启动');
             settings[`sched_start_${account.id}`] = startPlan.key;
             await this.store.saveSetting(`sched_start_${account.id}`, startPlan.key);
@@ -237,8 +300,10 @@ export class Monitor {
         }
         const stopPlan = account.stop_time ? planWindow(account.stop_time) : { inWindow: false, key: '' };
         if (stopPlan.inWindow && settings[`sched_stop_${account.id}`] !== stopPlan.key) {
-          if (await this.safeControlInstance(account, 'stop', shutdownMode)) {
-            actions.push(`定时停止(${shutdownMode})`);
+          const applied = await this.safeStop(account, stopMode, true);
+          if (applied) {
+            stoppedMode = applied;
+            actions.push(`定时停止(${applied})`);
             settings[`sched_stop_${account.id}`] = stopPlan.key;
             await this.store.saveSetting(`sched_stop_${account.id}`, stopPlan.key);
             await this.store.addLog('info', `执行定时停止 [${account.access_key_id}]`);
@@ -267,14 +332,15 @@ export class Monitor {
 
       if (shouldCheckApi) {
         const newTraffic = await this.safeGetTraffic(account);
-        let newStatus = await this.safeGetInstanceStatus(account);
-        if (newStatus === 'Unknown') {
+        let info = await this.safeGetInstance(account);
+        if (!info) {
           await new Promise((r) => setTimeout(r, 500));
-          newStatus = await this.safeGetInstanceStatus(account);
+          info = await this.safeGetInstance(account);
         }
 
-        if (newTraffic < 0) {
-          apiStatusLog = '流量API异常';
+        // null = 读数不可用，不能当 0 写库（会把面板与历史统计一起清零）
+        if (newTraffic === null) {
+          apiStatusLog = '流量读数不可用';
           newUpdateTime = lastUpdate;
         } else {
           traffic = newTraffic;
@@ -283,16 +349,18 @@ export class Monitor {
           await this.store.addDailyStat(account.id, traffic);
         }
 
-        if (newStatus === 'Unknown') {
+        if (!info) {
           newUpdateTime = lastUpdate;
           apiStatusLog += '(状态Unknown)';
         } else {
-          status = newStatus;
-          apiStatusLog += TRANSIENT_STATES.includes(newStatus) ? ' [过渡态]' : ' [稳定态]';
+          status = info.status;
+          stoppedMode = info.stoppedMode || stoppedMode;
+          publicIp = info.publicIp;
+          apiStatusLog += TRANSIENT_STATES.includes(info.status) ? ' [过渡态]' : ' [稳定态]';
         }
 
         // 失败计数 → 连续 2 次失败进入 5 分钟退避，成功则清零
-        if (newTraffic < 0 || newStatus === 'Unknown') {
+        if (newTraffic === null || !info) {
           const fails = (parseInt(settings[failKey] || '0', 10) || 0) + 1;
           settings[failKey] = String(fails);
           if (fails >= 2) {
@@ -308,7 +376,7 @@ export class Monitor {
           await this.store.saveSetting(failKey, 0);
         }
 
-        await this.store.updateAccountStatus(account.id, traffic, status, newUpdateTime);
+        await this.store.updateAccountStatus(account.id, traffic, status, newUpdateTime, stoppedMode, publicIp);
       } else {
         const timeLeft = Math.max(0, currentInterval - (currentTime - lastUpdate));
         apiStatusLog = currentTime < backoffUntil ? `缓存(接口退避中,${backoffUntil - currentTime}s)` : `缓存(${timeLeft}s)`;
@@ -317,8 +385,11 @@ export class Monitor {
       // ---- 3. 流量熔断 ----
       const maxTraffic = account.max_traffic;
       const usagePercent = maxTraffic > 0 ? Math.round((traffic / maxTraffic) * 10000) / 100 : 0;
-      let trafficDesc = `流量:${usagePercent}%`;
-      const isOverThreshold = usagePercent >= threshold;
+      // 绝对阈值优先：多台机器共用一个流量池时，百分比对单机没有意义
+      const isOverThreshold = thresholdGb > 0 ? traffic >= thresholdGb : usagePercent >= threshold;
+      const thresholdText = thresholdGb > 0 ? `${thresholdGb}GB` : `${threshold}%`;
+      let trafficDesc =
+        thresholdGb > 0 ? `流量:${traffic.toFixed(2)}/${maxTraffic}GB 阈值:${thresholdText}` : `流量:${usagePercent}%`;
       // 告警去重：超限期间只推一次，回落到阈值以下才复位（否则每 10 分钟一封邮件）
       const alertKey = `alert_${account.id}`;
       const alreadyAlerted = settings[alertKey] === '1';
@@ -327,22 +398,37 @@ export class Monitor {
         trafficDesc += '[警告]';
         // 关机动作每次刷新都尝试（实例可能被外部重新拉起），通知则只发一次
         if (shouldCheckApi && thresholdAction === 'stop_and_notify' && !['Stopped', 'Stopping'].includes(status)) {
-          if (await this.safeControlInstance(account, 'stop', shutdownMode)) {
-            actions.push('超限关机');
-            await this.store.addLog('warning', `流量超限自动关机 [${account.access_key_id}] 使用率:${usagePercent}%`);
-            await this.store.updateAccountStatus(account.id, traffic, 'Stopping', currentTime);
+          const applied = await this.safeStop(account, stopMode, true);
+          if (applied) {
+            stoppedMode = applied;
+            actions.push(`超限关机(${applied})`);
+            await this.store.addLog(
+              'warning',
+              `流量超限自动关机 [${account.access_key_id}] 使用率:${usagePercent}% 阈值:${thresholdText} 停机模式:${applied}`,
+            );
+            await this.store.updateAccountStatus(account.id, traffic, 'Stopping', currentTime, applied, publicIp);
             status = 'Stopping';
           }
         }
         if (shouldCheckApi && !alreadyAlerted) {
           if (thresholdAction !== 'stop_and_notify') {
             actions.push('超限告警');
-            await this.store.addLog('warning', `流量超限触发告警 [${account.access_key_id}] 使用率:${usagePercent}%`);
+            await this.store.addLog(
+              'warning',
+              `流量超限触发告警 [${account.access_key_id}] 使用率:${usagePercent}% 阈值:${thresholdText}`,
+            );
           }
           settings[alertKey] = '1';
           await this.store.saveSetting(alertKey, '1');
           const statusText = actions.includes('超限关机') ? '超限关机' : '超限';
-          const mailRes = await notifier.sendTrafficWarning(account.access_key_id, traffic, usagePercent, statusText, threshold);
+          const mailRes = await notifier.sendTrafficWarning(
+            account.access_key_id,
+            traffic,
+            usagePercent,
+            statusText,
+            threshold,
+            thresholdGb > 0 ? `${thresholdGb} GB` : undefined,
+          );
           await this.logNotificationResult(mailRes, account.access_key_id);
         }
       } else if (alreadyAlerted) {
@@ -355,7 +441,7 @@ export class Monitor {
       if (keepAlive && !isOverThreshold && !statusTransformed) {
         if (account.schedule_enabled == 0 || isTimeInRange(currentUserTime, account.start_time, account.stop_time)) {
           if (status === 'Stopped') {
-            if (await this.safeControlInstance(account, 'start')) {
+            if (await this.safeStart(account)) {
               actions.push('保活启动');
               await this.store.addLog('info', `执行保活启动 [${account.access_key_id}]`);
               const mailRes = await notifier.notifySchedule('保活启动', account, '检测到实例在工作时段非预期关机，已尝试自动启动。');
@@ -371,7 +457,7 @@ export class Monitor {
 
       if (statusTransformed) {
         const tempStatus = actions.includes('定时启动') ? 'Starting' : 'Stopping';
-        await this.store.updateAccountStatus(account.id, traffic, tempStatus, currentTime);
+        await this.store.updateAccountStatus(account.id, traffic, tempStatus, currentTime, stoppedMode, publicIp);
         apiStatusLog += ' -> 强制过渡态';
       }
 
@@ -431,6 +517,9 @@ export class Monitor {
         flow_total: item.flow_total,
         percentage: item.percentageOfUse,
         threshold: item.threshold,
+        threshold_gb: item.threshold_gb,
+        stopped_mode: item.stopped_mode,
+        public_ip: item.public_ip,
         monthly_cost: item.cost ? item.cost.monthly_cost : null,
         balance: item.cost ? item.cost.balance : null,
         currency: item.cost ? item.cost.currency : 'CNY',
@@ -451,6 +540,9 @@ export class Monitor {
     const traffic = account.traffic_used;
     const status = account.instance_status || 'Unknown';
     const usagePercent = account.max_traffic > 0 ? Math.round((traffic / account.max_traffic) * 10000) / 100 : 0;
+    const thresholdGb = Number(account.threshold_gb) || 0;
+    // 阈值口径与熔断一致：配了绝对 GB 就按 GB 判，否则按全局百分比
+    const overThreshold = thresholdGb > 0 ? traffic >= thresholdGb : usagePercent >= threshold;
 
     const item: any = {
       id: account.id,
@@ -460,9 +552,15 @@ export class Monitor {
       percentageOfUse: usagePercent,
       region: account.region_id,
       regionName: REGION_NAMES[account.region_id] || account.region_id,
-      rate95: usagePercent >= threshold,
+      rate95: overThreshold,
       threshold,
+      threshold_gb: thresholdGb,
+      thresholdLabel: thresholdGb > 0 ? `${thresholdGb} GB` : `${threshold}%`,
       instanceStatus: status,
+      // 真实停机模式（StopCharging/Stop/KeepCharging）与公网 IP：排障时最常问的两个字段
+      stopped_mode: account.stopped_mode || '',
+      stop_mode: account.stop_mode || '',
+      public_ip: account.public_ip || '',
       lastUpdated: lastUpdate > 0 ? fmtTime(lastUpdate) : '尚未采集',
       remark: account.remark || '',
     };
@@ -508,15 +606,25 @@ export class Monitor {
 
     const currentTime = Math.floor(Date.now() / 1000);
     const traffic = await this.safeGetTraffic(target);
-    const status = await this.safeGetInstanceStatus(target);
-    let finalTraffic = traffic;
-    if (traffic < 0) {
-      finalTraffic = target.traffic_used;
-    } else {
+    let info = await this.safeGetInstance(target);
+    if (!info) {
+      await new Promise((r) => setTimeout(r, 500));
+      info = await this.safeGetInstance(target);
+    }
+    let finalTraffic = target.traffic_used;
+    if (traffic !== null) {
+      finalTraffic = traffic;
       await this.store.addHourlyStat(id, traffic);
       await this.store.addDailyStat(id, traffic);
     }
-    await this.store.updateAccountStatus(id, finalTraffic, status, currentTime);
+    await this.store.updateAccountStatus(
+      id,
+      finalTraffic,
+      info?.status || target.instance_status || 'Unknown',
+      currentTime,
+      info ? info.stoppedMode || undefined : undefined,
+      info ? info.publicIp : undefined,
+    );
 
     const settings = await this.store.getAllSettings();
     const billingEnabled = settings['enable_billing'] === '1';
@@ -579,13 +687,27 @@ export class Monitor {
       }
     }
 
-    const shutdownMode = settings['shutdown_mode'] || 'KeepCharging';
-    const result = await this.safeControlInstance(account, action.toLowerCase() as 'start' | 'stop', shutdownMode);
-    if (result === true) {
-      await this.store.addLog('info', `手动控制实例 [${account.access_key_id}] 执行: ${action}`);
+    // 实例级停机模式优先，空则回落全局
+    const stopMode = String(account.stop_mode || '').trim() || settings['shutdown_mode'] || 'KeepCharging';
+    if (action.toLowerCase() === 'stop') {
+      const applied = await this.safeStop(account, stopMode);
+      if (!applied) return { success: false, message: '操作执行失败' };
+      await this.store.addLog('info', `手动控制实例 [${account.access_key_id}] 执行: stop 停机模式:${applied}`);
+      await this.store.updateAccountStatus(
+        account.id,
+        account.traffic_used,
+        'Stopping',
+        Math.floor(Date.now() / 1000),
+        applied,
+        undefined,
+      );
+      return { success: true, message: `指令发送成功（停机模式: ${applied}）` };
+    }
+    if (await this.safeStart(account)) {
+      await this.store.addLog('info', `手动控制实例 [${account.access_key_id}] 执行: start`);
       return { success: true, message: '指令发送成功' };
     }
-    return { success: false, message: `操作执行失败: ${result}` };
+    return { success: false, message: '操作执行失败' };
   }
 
   /** 账户历史图表数据 — 对应 getAccountHistory */

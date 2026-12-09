@@ -24,8 +24,8 @@ jobs:
         run: npm run typecheck
 
       # src/time.ts 是零依赖纯函数模块，node strip-types 可直接执行
-      - name: 时间窗口回归测试
-        run: node --experimental-strip-types --test test/time.test.mjs
+      - name: 纯函数与 SQL 契约回归测试
+        run: node --experimental-strip-types --test test/time.test.mjs test/traffic.test.mjs test/store-sync.test.mjs
 
       - name: Wrangler dry-run（不实际部署）
         run: npx wrangler deploy --dry-run --outdir ./dist-dry

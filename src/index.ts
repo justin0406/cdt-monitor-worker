@@ -10,6 +10,8 @@ import { Store } from './store';
 import { Monitor } from './monitor';
 import { Notifier } from './notify';
 import { createKeystore, isEncrypted, ENCRYPTED_SETTING_KEYS, type Keystore } from './keystore';
+import { normalizeHHMM } from './time';
+import { poolQuotaGb } from './traffic';
 
 interface Env {
   DB: any;
@@ -434,6 +436,8 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
     keep_alive: settings['keep_alive'] === '1',
     api_interval: parseInt(settings['api_interval'] || '600', 10) || 600,
     enable_billing: settings['enable_billing'] === '1',
+    daily_report_enabled: settings['daily_report_enabled'] === '1',
+    daily_report_time: settings['daily_report_time'] || '23:58',
     Notification: {
       email_enabled: settings['notify_email_enabled'] !== '0',
       email: settings['notify_email'] || '',
@@ -482,6 +486,13 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
       },
       remark: row.remark || '',
       siteType: row.site_type || 'china',
+      // 实例级策略：thresholdGb=0 表示用全局百分比；stopMode 空表示用全局 shutdown_mode
+      thresholdGb: row.threshold_gb || 0,
+      stopMode: row.stop_mode || '',
+      // 只读回显（保存时后端忽略，仅供面板排障）
+      publicIp: row.public_ip || '',
+      stoppedMode: row.stopped_mode || '',
+      poolDefaultGb: poolQuotaGb(row.region_id),
     });
   }
   return config;
@@ -574,6 +585,9 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean }, 
     ['keep_alive', data.keep_alive ? '1' : '0'],
     ['api_interval', data.api_interval ?? 600],
     ['enable_billing', data.enable_billing ? '1' : '0'],
+    ['daily_report_enabled', data.daily_report_enabled ? '1' : '0'],
+    // 空值回落默认 23:58；非法值存空串（monitor 里 parseHHMM<0 直接跳过，不会误发）
+    ['daily_report_time', normalizeHHMM(data.daily_report_time || '23:58') || '23:58'],
   );
 
   const N = data.Notification || {};
