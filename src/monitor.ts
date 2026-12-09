@@ -46,6 +46,9 @@ const TRANSIENT_STATES = ['Starting', 'Stopping', 'Pending', 'Unknown'];
 /** 计划任务补跑窗口（分钟）：cron 漏跑一两次也能在窗口内补上 */
 const SCHEDULE_CATCHUP_MINUTES = 30;
 
+/** 按行租约 TTL：比全局锁（170 秒）长一档，慢账号不会因为锁先过期就被别人重复处理 */
+const ACCOUNT_LEASE_SECONDS = 300;
+
 /** 单轮监控的共享上下文（循环外算一次，各账号只读） */
 interface AccountContext {
   settings: Record<string, string>;
@@ -57,12 +60,21 @@ interface AccountContext {
   thresholdAction: string;
   keepAlive: boolean;
   enableBilling: boolean;
+  /** 演练模式：只走流程、不下发任何阿里云写操作 */
+  dryRun: boolean;
+  /** 本轮唯一标识：按行租约的持有者标记 */
+  runId: string;
   userInterval: number;
   lastHeartbeat: number;
   minutesNow: number;
 }
 
 export class Monitor {
+  /**
+   * 演练模式（settings.dry_run）：读数照常、判断照常、通知照常，只跳过 start/stop
+   * 这类写操作。用来验证定时表、阈值、保活窗口配得对不对，又不怕真把机器关了。
+   */
+  private dryRun = false;
   private client = new AliyunClient();
 
   constructor(private store: Store, private keys: Keystore) {}
@@ -103,6 +115,10 @@ export class Monitor {
   }
 
   private async safeStart(account: Account): Promise<boolean> {
+    if (this.dryRun) {
+      await this.store.addLog('warning', `[演练] 跳过开机 [${String(account.access_key_id).slice(0, 7)}***]`);
+      return true;
+    }
     try {
       await this.client.startInstance(account);
       return true;
@@ -114,6 +130,10 @@ export class Monitor {
 
   /** 关机；返回实际生效的停机模式（可能是回退后的 Stop），失败返回 null */
   private async safeStop(account: Account, mode: string, fallback = false): Promise<string | null> {
+    if (this.dryRun) {
+      await this.store.addLog('warning', `[演练] 跳过停机（${mode}）[${String(account.access_key_id).slice(0, 7)}***]`);
+      return mode;
+    }
     try {
       return await this.client.stopInstance(account, mode, fallback);
     } catch (e: any) {
@@ -164,6 +184,8 @@ export class Monitor {
     const keepAlive = settings['keep_alive'] === '1';
     const enableBilling = settings['enable_billing'] === '1';
     const userInterval = parseInt(settings['api_interval'] || '600', 10) || 600;
+    this.dryRun = settings['dry_run'] === '1';
+    if (this.dryRun) console.log('[monitor] 演练模式：不会下发任何开机/停机指令');
 
     const accounts = await Promise.all((await this.store.getAccounts()).map((a) => this.keys.decryptAccount(a)));
     // 心跳降频基准必须在循环外取一次：原来在循环内取，多账号时 A 记账后 B 会被
@@ -183,6 +205,8 @@ export class Monitor {
       thresholdAction,
       keepAlive,
       enableBilling,
+      dryRun: this.dryRun,
+      runId: crypto.randomUUID(),
       userInterval,
       lastHeartbeat,
       minutesNow: Number(h) * 60 + Number(m),
@@ -265,6 +289,15 @@ export class Monitor {
       lastHeartbeat,
       minutesNow,
     } = ctx;
+    // 按行租约：同一台机器同一时刻只允许一个处理者。全局锁只能防「整轮重叠」，
+    // 防不住「上一轮某个慢账号还没跑完、下一轮已经进了同一个账号」——那种情况会
+    // 让同一台机器被下发两次开机、记两条日志。
+    const holder = `${ctx.runId}#${account.id}`;
+    if (!(await this.store.acquireLease(account.id, ACCOUNT_LEASE_SECONDS, holder))) {
+      await this.store.addLog('warning', `跳过本轮（该账号仍在处理中）[${account.access_key_id}]`);
+      return `[${account.access_key_id}] skipped: lease held`;
+    }
+
     // 实例级策略：threshold_gb>0 用绝对 GB（多机共池时更准），否则回落全局百分比；
     // stop_mode 空则回落全局 shutdown_mode
     const thresholdGb = Number(account.threshold_gb) || 0;
@@ -583,6 +616,7 @@ export class Monitor {
       if (actions.length > 0 || currentTime - lastHeartbeat >= 300) {
         await this.store.addLog('heartbeat', logLine);
       }
+      await this.store.releaseLease(account.id, holder).catch(() => {});
       return logLine;
     }
   }
@@ -802,6 +836,12 @@ export class Monitor {
     }
 
     const settings = await this.store.getAllSettings();
+    this.dryRun = settings['dry_run'] === '1';
+    if (this.dryRun) {
+      // 演练模式下手动操作也拦下来：返回「没做」而不是假装成功，免得用户以为关掉了
+      await this.store.addLog('warning', `[演练] 拒绝了手动 ${action} 请求 [${account.access_key_id}]`);
+      return { success: false, message: '当前为演练模式（DRY_RUN），不会真的下发开关机指令。' };
+    }
     const keepAlive = settings['keep_alive'] === '1';
     if (keepAlive && action.toLowerCase() === 'stop') {
       // 保活只会在"开机时段内"拉起实例。若配置了定时开关机且当前不在开机时段，

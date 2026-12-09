@@ -12,6 +12,7 @@ import { Notifier } from './notify';
 import { createKeystore, isEncrypted, ENCRYPTED_SETTING_KEYS, type Keystore } from './keystore';
 import { normalizeHHMM } from './time';
 import { poolQuotaGb } from './traffic';
+import { Auth, COOKIE_NAME, hashPassword, isPasswordHash, needsPasswordUpgrade, verifyPassword, csrfOk, safeEqual } from './auth';
 
 interface Env {
   DB: any;
@@ -21,10 +22,18 @@ interface Env {
   MASTER_KEY?: string;
 }
 
-const COOKIE_NAME = 'cdt_admin';
-const SESSION_TTL = 7 * 24 * 3600; // 7 天
 /** 前端提交的掩码值前缀：命中即视为"未修改"，保留库中原值 */
 const MASK_PREFIX = '********';
+
+export function maskSecret(value: string | null | undefined): string {
+  const s = String(value || '');
+  if (!s) return '';
+  return MASK_PREFIX + s.slice(-4);
+}
+
+export function isMasked(value: any): boolean {
+  return typeof value === 'string' && value.startsWith(MASK_PREFIX);
+}
 
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -60,80 +69,6 @@ function toHex(buf: ArrayBuffer): string {
   return Array.from(new Uint8Array(buf))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-}
-
-function hexToBytes(hex: string): Uint8Array | null {
-  if (!hex || hex.length % 2 !== 0) return null;
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    const byte = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(byte)) return null;
-    out[i] = byte;
-  }
-  return out;
-}
-
-async function hmacSign(secret: string, data: string): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return toHex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data)));
-}
-
-/** 常数时间字符串比较（先哈希消除长度差异） */
-async function safeEqual(a: string, b: string): Promise<boolean> {
-  if (!a || !b || a.length !== b.length) return false;
-  const enc = new TextEncoder();
-  const [ha, hb] = await Promise.all([crypto.subtle.digest('SHA-256', enc.encode(a)), crypto.subtle.digest('SHA-256', enc.encode(b))]);
-  const x = new Uint8Array(ha);
-  const y = new Uint8Array(hb);
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
-  return diff === 0;
-}
-
-export function maskSecret(value: string | null | undefined): string {
-  const s = String(value || '');
-  if (!s) return '';
-  return MASK_PREFIX + s.slice(-4);
-}
-
-export function isMasked(value: any): boolean {
-  return typeof value === 'string' && value.startsWith(MASK_PREFIX);
-}
-
-class Auth {
-  constructor(private secret: string) {}
-
-  async createSession(): Promise<string> {
-    const payload = `${Date.now()}.${crypto.randomUUID()}`;
-    const sig = await hmacSign(this.secret, payload);
-    return `${payload}.${sig}`;
-  }
-
-  async verify(token: string | null): Promise<boolean> {
-    if (!token) return false;
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    const payload = `${parts[0]}.${parts[1]}`;
-    const expected = await hmacSign(this.secret, payload);
-    const a = hexToBytes(expected);
-    const b = hexToBytes(parts[2]);
-    if (!a || !b || a.length !== b.length) return false;
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-    if (diff !== 0) return false;
-    const ts = parseInt(parts[0], 10);
-    if (!Number.isFinite(ts)) return false;
-    const age = Date.now() - ts;
-    return age >= 0 && age < SESSION_TTL * 1000;
-  }
-
-  sessionCookie(token: string, secure: boolean): string {
-    return `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL}${secure ? '; Secure' : ''}`;
-  }
-
-  clearCookie(): string {
-    return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
-  }
 }
 
 /** 会话密钥：优先 env.SESSION_SECRET，否则自动生成并持久化到 D1（isolate 内缓存） */
@@ -180,7 +115,9 @@ export default {
     await migrateSecretEncryption(store, keys).catch(() => {});
     const monitor = new Monitor(store, keys);
 
-    const auth = new Auth(sessionSecret);
+    // 会话 epoch：改口令/强制下线时 +1，签出去的 cookie 立即作废（无状态运行时的唯一手段）
+    const epoch = (await store.getSetting('session_epoch', '0')) || '0';
+    const auth = new Auth(sessionSecret, epoch);
     const isSecure = url.protocol === 'https:';
 
     try {
@@ -220,9 +157,23 @@ export default {
         }
         const { password } = (await request.json().catch(() => ({}))) as any;
         const settings = await store.getAllSettings();
-        const adminPass = await keys.decrypt(settings['admin_password'] || '');
+        const stored = settings['admin_password'] || '';
         // 未初始化时不允许任何密码通过（避免空密码直接登录）
-        if (adminPass && typeof password === 'string' && (await safeEqual(password, adminPass))) {
+        let ok = false;
+        if (stored && typeof password === 'string' && password) {
+          if (isPasswordHash(stored)) {
+            ok = await verifyPassword(password, stored);
+          } else {
+            // 旧版是可逆密文：解出明文比一次，成功后顺手重哈希成 PBKDF2（免迁移脚本）
+            const legacy = await keys.decrypt(stored);
+            ok = !!legacy && (await safeEqual(password, legacy));
+          }
+        }
+        if (ok) {
+          if (needsPasswordUpgrade(stored)) {
+            const iter = parseInt(settings['pwd_iterations'] || '0', 10) || undefined;
+            await store.saveSetting('admin_password', await hashPassword(password, iter));
+          }
           await store.clearLoginAttempts(ip);
           await store.addLog('info', `管理员登录成功 [IP: ${ip}]`);
           const token = await auth.createSession();
@@ -240,6 +191,12 @@ export default {
       // ---- 需鉴权接口 ----
       if (!(await auth.verify(getCookie(request, COOKIE_NAME)))) {
         return json({ error: 'Unauthorized' }, 403);
+      }
+      // 写操作必须带自定义头：跨站表单/图片请求加不了自定义头，带头的跨站 fetch 会被预检挡下。
+      // 只挡带 Cookie 的入口，/api/v1/* 走 Bearer，不受影响。
+      if (!csrfOk(request.method, request.headers.get('X-CDT-CSRF'))) {
+        await store.addLog('warning', `拒绝疑似 CSRF 请求: ${action} ${request.method}`);
+        return json({ success: false, message: '缺少 CSRF 标记头（请刷新页面后重试）' }, 403);
       }
 
       switch (action) {
@@ -260,11 +217,27 @@ export default {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
           const data = await request.json();
           try {
-            await saveConfig(store, data, {}, keys);
-            return json({ success: true });
+            const { passwordChanged } = await saveConfig(store, data, {}, keys);
+            if (!passwordChanged) return json({ success: true });
+            // 换口令 = 所有旧会话作废；当前设备换发一张新 epoch 的 cookie，免得自己被踢下线
+            const nextEpoch = String((parseInt(epoch, 10) || 0) + 1);
+            await store.saveSetting('session_epoch', nextEpoch);
+            await store.addLog('info', '管理员密码已更新，其他设备会话已失效');
+            const fresh = new Auth(sessionSecret, nextEpoch);
+            const token = await fresh.createSession();
+            return json({ success: true }, 200, { 'Set-Cookie': fresh.sessionCookie(token, isSecure) });
           } catch (e: any) {
             return json({ success: false, message: e?.message || '保存失败' });
           }
+        }
+        case 'revoke_sessions': {
+          if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
+          const nextEpoch = String((parseInt(epoch, 10) || 0) + 1);
+          await store.saveSetting('session_epoch', nextEpoch);
+          await store.addLog('info', '已强制下线其他设备');
+          const fresh = new Auth(sessionSecret, nextEpoch);
+          const token = await fresh.createSession();
+          return json({ success: true }, 200, { 'Set-Cookie': fresh.sessionCookie(token, isSecure) });
         }
         case 'regenerate_api_key': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
@@ -439,6 +412,7 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
     daily_report_enabled: settings['daily_report_enabled'] === '1',
     daily_report_time: settings['daily_report_time'] || '23:58',
     notify_keepalive_enabled: settings['notify_keepalive_enabled'] !== '0',
+    dry_run: settings['dry_run'] === '1',
     Notification: {
       email_enabled: settings['notify_email_enabled'] !== '0',
       email: settings['notify_email'] || '',
@@ -565,15 +539,24 @@ async function resolveAccountSecrets(store: Store, incoming: any[], keys: Keysto
   );
 }
 
-async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean }, keys: Keystore): Promise<void> {
+async function saveConfig(
+  store: Store,
+  data: any,
+  opts: { isSetup?: boolean },
+  keys: Keystore,
+): Promise<{ passwordChanged: boolean }> {
   const existing = await store.getAllSettings();
   const pairs: [string, string | number][] = [];
 
   // 密码：留空/未提交 = 不修改（避免误清空后系统重新开放初始化向导）
+  // 口令存 PBKDF2 哈希（不可逆）；旧版可逆密文在下次登录时自动升级
   const pwd = typeof data.admin_password === 'string' ? data.admin_password.trim() : '';
+  let passwordChanged = false;
   if (pwd) {
     if (pwd.length < 4) throw new Error('管理员密码至少 4 位');
-    pairs.push(['admin_password', await keys.encrypt(pwd)]);
+    const iter = parseInt(existing['pwd_iterations'] || '0', 10) || undefined;
+    pairs.push(['admin_password', await hashPassword(pwd, iter)]);
+    passwordChanged = true;
   } else if (!existing['admin_password'] || opts.isSetup) {
     throw new Error('管理员密码不能为空');
   }
@@ -588,6 +571,7 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean }, 
     ['enable_billing', data.enable_billing ? '1' : '0'],
     ['daily_report_enabled', data.daily_report_enabled ? '1' : '0'],
     ['notify_keepalive_enabled', data.notify_keepalive_enabled === false ? '0' : '1'],
+    ['dry_run', data.dry_run ? '1' : '0'],
     // 空值回落默认 23:58；非法值存空串（monitor 里 parseHHMM<0 直接跳过，不会误发）
     ['daily_report_time', normalizeHHMM(data.daily_report_time || '23:58') || '23:58'],
   );
@@ -641,4 +625,5 @@ async function saveConfig(store: Store, data: any, opts: { isSetup?: boolean }, 
 
   // 账号同步
   await store.syncAccounts(await resolveAccountSecrets(store, data.Accounts || [], keys));
+  return { passwordChanged };
 }

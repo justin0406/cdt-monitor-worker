@@ -85,3 +85,10 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_open ON events (account_id, kind, status);
 CREATE INDEX IF NOT EXISTS idx_events_started ON events (started_at);
+
+-- 按行租约：同一台机器同一时刻只允许一个处理者（全局锁防不住慢账号跨轮重叠）
+CREATE TABLE IF NOT EXISTS account_leases (
+  account_id INTEGER PRIMARY KEY,
+  expires_at INTEGER NOT NULL,
+  holder TEXT NOT NULL DEFAULT ''
+);

@@ -19,6 +19,7 @@
 
 **自动化**
 
+- **演练模式（DRY_RUN）** — 只走流程、不下发开关机指令：读数/阈值/保活/通知照常，用来验证定时表与窗口配得对不对
 - **实例保活** — 抢占式实例在工作时段意外关机后自动拉起：按次数判死（3 次）与过渡态宽限（480 秒），一次连续故障只留一条事件，恢复确认后才收尾
 - **定时开关机** — 每日定时计划（Asia/Shanghai），带 30 分钟补跑窗口
 - **每日报告** — 每天固定时间推送一次全账号汇总（额度/使用率/剩余/阈值/状态/公网 IP/费用），当天只发一次
@@ -290,9 +291,13 @@ npx wrangler d1 execute cdt_monitor --remote --command "DELETE FROM settings WHE
 
 ## 安全说明
 
-- 敏感字段（AK Secret、SMTP 密码、Telegram Token、Bark Device Key、API Key、管理员密码）以 AES-256-GCM 加密存储，主密钥来自 `MASTER_KEY`，未设置时从 `SESSION_SECRET` 经 HKDF 派生
+- 敏感字段（AK Secret、SMTP 密码、Telegram Token、Bark Device Key、API Key）以 AES-256-GCM 加密存储，主密钥来自 `MASTER_KEY`，未设置时从 `SESSION_SECRET` 经 HKDF 派生
+- **管理员口令存 PBKDF2-HMAC-SHA256 哈希**（`pbkdf2$迭代数$盐$哈希`，默认 6 万次迭代，随机 16 字节盐），不可逆；旧版可逆密文在**下次登录成功时自动升级**，不需要迁移脚本。付费计划可把库里 `pwd_iterations` 调到 200000 以上（只影响新口令）
+  - 为什么是 6 万而不是 OWASP 的 60 万：Workers 免费计划单请求 CPU 只有 10ms，PBKDF2 是纯 CPU 活，迭代太高会直接撞 CPU 上限（1102 → 登录 500）。配合「5 次失败锁 15 分钟」的口令爆破防线，6 万次足够
 - 旧版本升级上来的明文数据，会在首次运行时自动重加密（幂等）
-- 会话为 HMAC 签名 Cookie（7 天有效，HttpOnly + SameSite=Lax），无服务端会话表；如需强制全体下线，更换 `SESSION_SECRET`
+- 会话为 HMAC 签名 Cookie（7 天有效，HttpOnly + SameSite=Lax），无服务端会话表；token 形如 `ts.epoch.uuid.sig`
+  - **epoch 机制**：库里的 `session_epoch` 计数器，**改口令或点「退出其他设备」时 +1**，所有旧 cookie 立即失效——这是无状态运行时里唯一能做「强制下线」的手段（否则只能等 7 天自然过期）。改口令时当前设备会换发一张新 epoch 的 cookie，不会把自己踢出去
+- **CSRF**：带 Cookie 的写操作必须带自定义头 `X-CDT-CSRF: 1`。跨站表单/图片请求加不了自定义头，带头的跨站 fetch 会先触发预检并被同源策略挡下；前端在每个写请求上统一补这个头
 - 所有写操作只接受 POST；API 响应附带 `nosniff` / `DENY` / `no-referrer` 安全头
 - 数据存于 Cloudflare D1，**请勿公开面板地址**
 

@@ -12,9 +12,14 @@
 import type { Account } from './aliyun';
 
 const PREFIX = 'enc:v1:';
-/** 加密落盘的 settings 键（与前端掩码协议覆盖的字段一致；session_secret 是密钥来源本身，必须除外） */
+/**
+ * 加密落盘的 settings 键（与前端掩码协议覆盖的字段一致；session_secret 是密钥来源本身，必须除外）。
+ *
+ * `admin_password` **不在**这个列表里：口令现在存 PBKDF2 单向哈希，不是可逆密文。
+ * 若留在这里，`migrateSecretEncryption` 会把哈希再 AES 加密一层——下次登录
+ * `isPasswordHash()` 认不出来，人直接被锁在门外。新增可逆密钥字段时再往这里加。
+ */
 export const ENCRYPTED_SETTING_KEYS = [
-  'admin_password',
   'api_key',
   'notify_password',
   'notify_tg_token',

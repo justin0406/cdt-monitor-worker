@@ -446,6 +446,11 @@
                                     :placeholder="config.has_password ? '留空表示不修改' : '请设置管理员密码'"
                                     class="w-full glass-input rounded-xl px-4 py-2 text-sm">
                             </div>
+                            <div class="flex items-center justify-between px-2">
+                                <p class="text-[10px] text-gray-400 leading-relaxed">改密码会让其他设备的登录立即失效</p>
+                                <button @click="revokeSessions"
+                                    class="shrink-0 whitespace-nowrap text-[10px] text-gray-400 hover:text-[#FF3B30] transition-colors">退出其他设备</button>
+                            </div>
                             <div class="space-y-1">
                                 <div class="flex items-center justify-between ml-2">
                                     <label class="text-xs font-medium text-gray-500">API Key（组件/快捷指令）</label>
@@ -632,6 +637,36 @@
                                     <input type="checkbox" v-model="config.notify_keepalive_enabled" id="toggle-keepalive-notify"
                                         class="peer sr-only" />
                                     <label for="toggle-keepalive-notify"
+                                        class="block overflow-hidden h-5 w-10 rounded-full bg-gray-300 cursor-pointer transition-colors peer-checked:bg-[#1C1C1E]"></label>
+                                    <div
+                                        class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5">
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="flex items-center justify-between pt-2">
+                                <div class="flex items-center gap-1">
+                                    <label class="text-xs font-medium text-gray-500 ml-2">演练模式</label>
+                                    <div class="group relative flex items-center">
+                                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
+                                            stroke-width="1.5" stroke="currentColor"
+                                            class="w-3.5 h-3.5 text-gray-400 cursor-help hover:text-gray-600 transition-colors">
+                                            <path stroke-linecap="round" stroke-linejoin="round"
+                                                d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
+                                        </svg>
+                                        <div
+                                            class="tooltip-content absolute bottom-full mb-2 w-64 md:w-72 p-4 bg-[#1C1C1E]/95 backdrop-blur-md text-white text-xs rounded-2xl shadow-[0_8px_30px_rgba(0,0,0,0.3)] z-50 border border-gray-700 pointer-events-none text-left leading-relaxed">
+                                            <p class="text-gray-300">开启后只走流程、不下发任何开关机指令：读数、阈值判断、保活事件、通知都照常，
+                                                用来验证定时表和窗口配得对不对。手动开关机也会被拒绝。</p>
+                                            <div
+                                                class="absolute top-full left-10 md:left-1/2 md:-translate-x-1/2 -mt-2 border-8 border-transparent border-t-[#1C1C1E]/95">
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="relative inline-block w-10 mr-2">
+                                    <input type="checkbox" v-model="config.dry_run" id="toggle-dry-run" class="peer sr-only" />
+                                    <label for="toggle-dry-run"
                                         class="block overflow-hidden h-5 w-10 rounded-full bg-gray-300 cursor-pointer transition-colors peer-checked:bg-[#1C1C1E]"></label>
                                     <div
                                         class="absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5">
@@ -1193,6 +1228,21 @@
     <script>
         const { createApp, ref, onMounted, onUnmounted, computed } = Vue;
 
+        // 同源写请求统一带 CSRF 标记头。跨站表单/图片加不了自定义头，带头的跨站 fetch
+        // 会先触发预检、被同源策略挡下——比沿途给十几个 fetch 手工加头可靠得多。
+        (() => {
+            const nativeFetch = window.fetch.bind(window);
+            window.fetch = (input, init = {}) => {
+                const method = String((init && init.method) || 'GET').toUpperCase();
+                if (method !== 'GET' && method !== 'HEAD') {
+                    const headers = new Headers((init && init.headers) || {});
+                    headers.set('X-CDT-CSRF', '1');
+                    init = { ...init, headers };
+                }
+                return nativeFetch(input, init);
+            };
+        })();
+
         createApp({
             setup() {
                 const statusData = ref([]);
@@ -1271,6 +1321,7 @@
                     daily_report_enabled: false,
                     daily_report_time: '23:58',
                     notify_keepalive_enabled: true,
+                    dry_run: false,
                     shutdown_mode: 'KeepCharging',
                     threshold_action: 'stop_and_notify',
                     keep_alive: false,
@@ -1610,6 +1661,13 @@
                     }
                 };
 
+                const revokeSessions = async () => {
+                    if (!confirm('让其他设备上的登录立即失效？（当前设备会保留）')) return;
+                    const res = await fetch('?action=revoke_sessions', { method: 'POST' });
+                    const data = await res.json().catch(() => ({}));
+                    alert(data.success ? '其他设备已下线' : (data.error || data.message || '操作失败'));
+                };
+
                 const toggleAdmin = () => {
                     if (isAdmin.value) {
                         fetch('?action=logout', { method: 'POST' }).then(() => {
@@ -1687,6 +1745,7 @@
                         if (typeof data.daily_report_enabled === 'undefined') data.daily_report_enabled = false;
                         if (!data.daily_report_time) data.daily_report_time = '23:58';
                         if (typeof data.notify_keepalive_enabled === 'undefined') data.notify_keepalive_enabled = true;
+                        if (typeof data.dry_run === 'undefined') data.dry_run = false;
 
                         config.value = data;
                     } catch (e) { console.error(e); }

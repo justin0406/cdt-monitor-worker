@@ -100,6 +100,13 @@ const SCHEMA_STATEMENTS = [
     finished_at INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_events_open ON events (account_id, kind, status)`,
+  // 按行租约：每分钟 cron + 面板刷新可能同时落到同一台机器上，
+  // 全局锁只能防「整轮重叠」，防不住「上一轮某个账号还没跑完、下一轮已经进了别的账号」
+  `CREATE TABLE IF NOT EXISTS account_leases (
+    account_id INTEGER PRIMARY KEY,
+    expires_at INTEGER NOT NULL,
+    holder TEXT NOT NULL DEFAULT ''
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_events_started ON events (started_at)`,
 ];
 
@@ -437,6 +444,32 @@ export class Store {
       .prepare('UPDATE events SET status=?, detail=?, updated_at=?, finished_at=? WHERE id=?')
       .bind(status, detail, at, at, id)
       .run();
+  }
+
+  // ============ 按行租约 ============
+  /**
+   * 抢占一台机器的处理权。D1 没有「条件返回」，用两步都幂等的写法：
+   *   1) UPDATE … WHERE expires_at < now —— 过期的旧租约可以被抢；
+   *   2) INSERT OR IGNORE —— 还没有行时建一个。
+   * 两步的 changes 任一为 1 即视为抢到；都为 0 说明别人正持有且没过期。
+   */
+  async acquireLease(accountId: number, ttlSeconds: number, holder: string, at = now()): Promise<boolean> {
+    const expires = at + Math.max(30, ttlSeconds);
+    const upd = await this.db
+      .prepare('UPDATE account_leases SET expires_at=?, holder=? WHERE account_id=? AND expires_at<?')
+      .bind(expires, holder, accountId, at)
+      .run();
+    if (Number(upd?.meta?.changes || 0) > 0) return true;
+    const ins = await this.db
+      .prepare('INSERT OR IGNORE INTO account_leases (account_id, expires_at, holder) VALUES (?, ?, ?)')
+      .bind(accountId, expires, holder)
+      .run();
+    return Number(ins?.meta?.changes || 0) > 0;
+  }
+
+  /** 只释放自己持有的租约：别人抢走（并发超时）后不能替对方解锁 */
+  async releaseLease(accountId: number, holder: string): Promise<void> {
+    await this.db.prepare('DELETE FROM account_leases WHERE account_id=? AND holder=?').bind(accountId, holder).run();
   }
 
   async pruneEvents(keepDays = 30): Promise<void> {
