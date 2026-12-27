@@ -120,6 +120,8 @@ export class Monitor {
   private client: AliyunClient;
   private store: Store;
   private keys: Keystore;
+  /** 本轮最后运行时间：不在 runOnce 里单独写库，而是在 finally 释放锁时与锁清零合并成一次 batch */
+  private pendingLastRun: number | null = null;
 
   // 显式字段 + 可选 client 注入：node --experimental-strip-types 不支持参数属性，
   // 注入假 client 后编排层（租约释放/手动开机/锁所有权）也能单测
@@ -206,7 +208,13 @@ export class Monitor {
     try {
       return await this.runOnce(runId);
     } finally {
-      await this.store.releaseMonitorLock(lockHolder).catch(() => {});
+      const lastRunAt = this.pendingLastRun;
+      this.pendingLastRun = null;
+      // 锁清零 + last_monitor_run 合并为一次 batch 写入（同一往返，省一次每分钟固定写）
+      const release = lastRunAt != null
+        ? this.store.releaseMonitorLock(lockHolder, lastRunAt)
+        : this.store.releaseMonitorLock(lockHolder);
+      await release.catch(() => {});
     }
   }
 
@@ -282,7 +290,8 @@ export class Monitor {
       }
     }
 
-    await this.store.updateLastRunTime(currentTime);
+    // 最后运行时间暂存，由 monitor() 在释放锁时合并写入（仍在本轮其它步骤之前取值，语义不变）
+    this.pendingLastRun = currentTime;
     const reportLine = await this.maybeDailyReport(settings, notifier, currentTime, ctx.minutesNow).catch((e: any) => {
       console.error('[monitor] daily report failed:', e?.message || e);
       return '';

@@ -32,6 +32,7 @@ function makeAccount(overrides = {}) {
 function makeFakeStore(opts = {}) {
   const calls = [];
   const handlers = {
+    getLastHeartbeatTime: async () => 0,
     acquireLease: async () => (opts.lease === undefined ? true : opts.lease),
     getOpenEvent: async () => null,
     openEvent: async () => 1,
@@ -63,6 +64,12 @@ function makeFakeStore(opts = {}) {
     'getAccounts',
     'acquireMonitorLock',
     'releaseMonitorLock',
+    'getLastHeartbeatTime',
+    'pruneLogs',
+    'pruneStats',
+    'pruneBillingCache',
+    'pruneEvents',
+    'updateLastRunTime',
   ];
   const store = { calls };
   for (const name of names) {
@@ -385,4 +392,33 @@ test('C15 refreshAccount：两读数均失败时保留 updated_at、不写状态
   } finally {
     globalThis.setTimeout = realSetTimeout;
   }
+});
+
+test('C16 monitor()：锁释放与 last_monitor_run 合并（releaseMonitorLock 带 lastRunAt），不再单独写 last_run', async () => {
+  const store = makeFakeStore({ accounts: [] });
+  const monitor = new Monitor(store, fakeKeys, makeFakeClient());
+  monitor.runOnce = async () => {
+    monitor.pendingLastRun = 1_800_000_123;
+    return 'ok';
+  };
+  const out = await monitor.monitor();
+  assert.equal(out, 'ok');
+  const acq = store.calls.find((c) => c.name === 'acquireMonitorLock');
+  const rel = store.calls.filter((c) => c.name === 'releaseMonitorLock');
+  assert.equal(rel.length, 1);
+  assert.deepEqual(rel[0].args, [`1700000000#${acq.args[1]}`, 1_800_000_123]);
+  assert.equal(store.calls.filter((c) => c.name === 'updateLastRunTime').length, 0);
+});
+
+test('C16 真实 runOnce 路径：结束后 pendingLastRun 由 finally 合并写入并在下一轮清空', async () => {
+  const store = makeFakeStore({ accounts: [] });
+  const monitor = new Monitor(store, fakeKeys, makeFakeClient());
+  const before = Math.floor(Date.now() / 1000);
+  await monitor.monitor();
+  const rel = store.calls.filter((c) => c.name === 'releaseMonitorLock');
+  assert.equal(rel.length, 1);
+  assert.equal(rel[0].args.length, 2);
+  assert.ok(rel[0].args[1] >= before && rel[0].args[1] <= Math.floor(Date.now() / 1000));
+  assert.equal(monitor.pendingLastRun, null, 'finally 里清空，避免下一轮复用旧值');
+  assert.equal(store.calls.filter((c) => c.name === 'updateLastRunTime').length, 0);
 });

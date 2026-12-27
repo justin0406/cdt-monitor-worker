@@ -9,6 +9,7 @@ class FakeDb {
   constructor(changes) {
     this.changes = changes.slice(); // 每次 run 依次返回的 changes
     this.log = [];
+    this.batches = [];
     this.firstRow = null; // first() 返回的行（登录占位读回计数用）
   }
   prepare(sql) {
@@ -36,40 +37,35 @@ class FakeDb {
       },
     };
   }
-  async batch() {
+  async batch(stmts) {
+    this.batches.push(stmts.map((st) => ({ sql: st.sql, args: st.args })));
     return [];
   }
 }
 
-test('抢租约：旧租约过期 → UPDATE 命中即成功，不再 INSERT', async () => {
-  const db = new FakeDb([1, 1]);
+test('C16 抢租约：单条 upsert（INSERT … ON CONFLICT DO UPDATE … WHERE 过期）一次往返', async () => {
+  const db = new FakeDb([1]);
   const store = new Store(db);
   assert.equal(await store.acquireLease(7, 300, 'runA#7', 1000), true);
-  assert.equal(db.log.length, 1, 'UPDATE 命中后不应再发 INSERT');
-  assert.match(db.log[0].sql, /^UPDATE account_leases/);
-  assert.match(db.log[0].sql, /expires_at<\?/, '必须带过期条件，否则会把在用的租约抢走');
-  assert.deepEqual(db.log[0].args, [1300, 'runA#7', 7, 1000], '过期时间 = now + ttl');
+  assert.equal(db.log.length, 1, '无论新建还是抢占都只有一条语句');
+  assert.match(db.log[0].sql, /^INSERT INTO account_leases \(account_id, expires_at, holder\)/);
+  assert.match(db.log[0].sql, /ON CONFLICT\(account_id\) DO UPDATE/);
+  assert.match(db.log[0].sql, /WHERE account_leases\.expires_at < \?/, '必须带过期条件，否则会把在用的租约抢走');
+  assert.deepEqual(db.log[0].args, [7, 1300, 'runA#7', 1000], '占位符顺序：id, expires, holder, at；过期时间 = now + ttl');
 });
 
-test('抢租约：还没有行 → UPDATE 0 行、INSERT OR IGNORE 成功', async () => {
-  const db = new FakeDb([0, 1]);
-  const store = new Store(db);
-  assert.equal(await store.acquireLease(7, 300, 'runB#7', 2000), true);
-  assert.equal(db.log.length, 2);
-  assert.match(db.log[1].sql, /^INSERT OR IGNORE INTO account_leases/);
-});
-
-test('抢租约：别人正持有且未过期 → 两步都 0 行，返回 false', async () => {
-  const db = new FakeDb([0, 0]);
+test('C16 抢租约：别人正持有且未过期 → WHERE 不成立 changes=0，返回 false', async () => {
+  const db = new FakeDb([0]);
   const store = new Store(db);
   assert.equal(await store.acquireLease(7, 300, 'runC#7', 3000), false);
+  assert.equal(db.log.length, 1);
 });
 
-test('抢租约：ttl 有下限，负数/极小值不会造出「一抢就过期」的租约', async () => {
+test('C16 抢租约：ttl 有下限，负数/极小值不会造出「一抢就过期」的租约', async () => {
   const db = new FakeDb([1]);
   const store = new Store(db);
   await store.acquireLease(7, 0, 'runD#7', 5000);
-  assert.equal(db.log[0].args[0], 5030, 'ttl 至少 30 秒');
+  assert.equal(db.log[0].args[1], 5030, 'ttl 至少 30 秒');
 });
 
 test('释放租约：只删自己的 holder', async () => {
@@ -115,6 +111,20 @@ test('监控锁释放：条件更新，只清自己持有的锁（超时被抢�
   await store.releaseMonitorLock('1700000000#runA');
   assert.match(db.log[0].sql, /^UPDATE settings SET value = '0' WHERE key = \? AND value = \?/);
   assert.deepEqual(db.log[0].args, ['monitor_lock', '1700000000#runA']);
+  assert.equal(db.batches.length, 0);
+});
+
+test('C16 监控锁释放 + last_monitor_run 合并为一次 batch（同一往返）', async () => {
+  const db = new FakeDb([]);
+  const store = new Store(db);
+  await store.releaseMonitorLock('1700000000#runA', 1800000123);
+  assert.equal(db.log.length, 0, '不应再单独 run 一次释放语句');
+  assert.equal(db.batches.length, 1);
+  const [first, second] = db.batches[0];
+  assert.match(first.sql, /^UPDATE settings SET value = '0' WHERE key = \? AND value = \?/);
+  assert.deepEqual(first.args, ['monitor_lock', '1700000000#runA']);
+  assert.match(second.sql, /^INSERT OR REPLACE INTO settings \(key, value\) VALUES \(\?, \?\)/);
+  assert.deepEqual(second.args, ['last_monitor_run', '1800000123']);
 });
 
 test('C5 登录占位：先原子 upsert 自增，再读回占位后的计数', async () => {

@@ -291,6 +291,13 @@ Workers 免费档每次 invocation 只有 **50 个子请求** 和 **10ms CPU**�
 2. Dashboard → Workers & Pages → `cdt-monitor` → **Logs**（`[observability] enabled = true` 已开启）逐条看 cron invocation 的 **CPU time / Wall time / Subrequests / Outcome**；`exceededResources` 或 `1102` 即 CPU 超 10ms，子请求超限会直接以异常结束整轮；
 3. 压测路径：从 1 个账号起，观察一个「整点强制采集」分钟的 CPU/子请求；再加到 2、3 个账号重复。需要触发重试路径时，可在阿里云侧制造一次限流（或临时填错 AK 观察 4xx 立即失败不重试）；验收标准：最坏分钟内不出现 `Too many subrequests`，CPU 在 Dashboard 中稳定 < 10ms。
 
+**D1 写入与冷启动（配额友好）**
+
+- **冷启动**：`ensureSchema` 先读 1 次 `settings.schema_version`，等于当前版本直接返回（isolate 内再缓存，后续请求 0 次 D1）；首次部署/升级时才跑 DDL，且把全部建表/索引语句、老库补列 `ALTER`、旧版 `login_attempts` 重建和版本号写入合并成 **一次 `db.batch()`**（原来冷 isolate 要串行 23–27 次往返）。
+- **租约**：`acquireLease` 改为单条 `INSERT … ON CONFLICT(account_id) DO UPDATE … WHERE expires_at < ?`（按 `meta.changes` 判抢到），每账号一轮从 UPDATE+INSERT+DELETE 三次写降为 upsert+DELETE 两次。
+- **锁 + 最后运行时间**：`releaseMonitorLock(holder, lastRunAt)` 把「条件释放锁」与写 `last_monitor_run` 合并为一次 `db.batch()`，每分钟少一次独立写往返。
+- 免费 D1 写额度 10 万行/天：稳态每分钟固定写 ≈ 锁 1 + 释放/最后运行 2（同一 batch）+ 每账号 2；按此仍建议免费档 ≤2 个账号（与上面的子请求预算一致），更多账号请上 Workers Paid。
+
 **时区** — 所有定时逻辑按 **Asia/Shanghai** 计算（与原版 Docker 一致），与 Worker 运行所在地无关。
 
 ## 常见问题
