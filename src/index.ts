@@ -12,7 +12,7 @@ import { Notifier } from './notify.ts';
 import { createKeystore, isEncrypted, ENCRYPTED_SETTING_KEYS, type Keystore } from './keystore.ts';
 import { normalizeHHMM } from './time.ts';
 import { poolQuotaGb } from './traffic.ts';
-import { Auth, COOKIE_NAME, hashPassword, isPasswordHash, needsPasswordUpgrade, verifyPassword, csrfOk, safeEqual } from './auth.ts';
+import { Auth, COOKIE_NAME, hashPassword, isPasswordHash, needsPasswordUpgrade, verifyPassword, csrfOk, safeEqual, MIN_PASSWORD_LENGTH } from './auth.ts';
 
 interface Env {
   DB: any;
@@ -71,6 +71,30 @@ export async function readJson(request: Request): Promise<JsonBodyResult> {
 }
 
 const BAD_JSON_BODY = { success: false, message: '请求体不是合法 JSON' };
+
+/** 登录限流阈值：单 IP 15 分钟 5 次；全局桶 15 分钟 30 次（防换 IP 爆破） */
+export const LOGIN_IP_LIMIT = 5;
+export const LOGIN_GLOBAL_LIMIT = 30;
+export const LOGIN_GLOBAL_BUCKET = '__global__';
+
+/** 占位后的计数是否超限（大于阈值才拒绝：前 N 个并发各占一个名额） */
+export function isLoginLocked(ipAttempts: number, globalAttempts: number): boolean {
+  return ipAttempts > LOGIN_IP_LIMIT || globalAttempts > LOGIN_GLOBAL_LIMIT;
+}
+
+/**
+ * 登录前置占位：先原子自增 IP 桶与全局桶，再判断是否超限。
+ * 必须在密码校验之前调用 —— 并发请求各自拿到递增后的计数，第 N+1 个直接拒绝，
+ * 不会出现「都读到 0 次后一起跑 PBKDF2」的并发绕过。
+ */
+export async function beginLoginAttempt(
+  store: Store,
+  ip: string,
+): Promise<{ locked: boolean; ipCount: number; globalCount: number }> {
+  const ipCount = await store.reserveLoginAttempt(ip);
+  const globalCount = await store.reserveLoginAttempt(LOGIN_GLOBAL_BUCKET);
+  return { locked: isLoginLocked(ipCount, globalCount), ipCount, globalCount };
+}
 
 function randomHex(bytes = 24): string {
   const buf = new Uint8Array(bytes);
@@ -154,21 +178,36 @@ export default {
         }
         const body = await readJson(request);
         if (!body.ok) return json(BAD_JSON_BODY, 400);
+        // 并发首启：两个 setup 同时通过 isInitialized 检查时，靠原子占位的 setup_lock 只放行一个；
+        // 初始化完成后释放占位（后续再进 setup 由 admin_password 判定拒绝，删密码重置密码流程不受影响）
+        if (!(await store.claimSetupLock())) {
+          return json({ success: false, message: 'System already initialized' }, 403);
+        }
         try {
+          const latest = await store.getAllSettings();
+          if (store.isInitialized(latest)) {
+            return json({ success: false, message: 'System already initialized' }, 403);
+          }
           await saveConfig(store, body.data, { isSetup: true }, keys);
           const token = await auth.createSession();
           return json({ success: true }, 200, { 'Set-Cookie': auth.sessionCookie(token, isSecure) });
         } catch (e: any) {
           return json({ success: false, message: e?.message || 'Setup failed' });
+        } finally {
+          await store.releaseSetupLock().catch(() => {});
         }
       }
 
       if (action === 'login') {
         if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
         const ip = clientIp(request);
-        const attempts = await store.getRecentFailedAttempts(ip);
-        if (attempts >= 5) {
-          await store.addLog('warning', `登录被锁定: IP ${ip} 尝试次数过多`);
+        // 先原子占位再校验：并发请求各自拿到递增计数，第 6 个（或全局第 31 个）直接拒绝，不等 PBKDF2
+        const attempt = await beginLoginAttempt(store, ip);
+        if (attempt.locked) {
+          // 只在跨过阈值那一刻记日志，避免被爆破时每次请求都写一行 D1 日志
+          if (attempt.ipCount === LOGIN_IP_LIMIT + 1 || attempt.globalCount === LOGIN_GLOBAL_LIMIT + 1) {
+            await store.addLog('warning', `登录被锁定: IP ${ip} 尝试次数过多`);
+          }
           return json({ success: false, message: '错误次数过多，请 15 分钟后再试。' });
         }
         const { password } = (await request.json().catch(() => ({}))) as any;
@@ -190,12 +229,14 @@ export default {
             const iter = parseInt(settings['pwd_iterations'] || '0', 10) || undefined;
             await store.saveSetting('admin_password', await hashPassword(password, iter));
           }
+          // 成功登录重置 IP 桶与全局桶，避免正常管理员被自己之前的失败尝试牵连
           await store.clearLoginAttempts(ip);
+          await store.clearLoginAttempts(LOGIN_GLOBAL_BUCKET);
           await store.addLog('info', `管理员登录成功 [IP: ${ip}]`);
           const token = await auth.createSession();
           return json({ success: true }, 200, { 'Set-Cookie': auth.sessionCookie(token, isSecure) });
         }
-        await store.recordLoginAttempt(ip);
+        // 失败不再追加计数：占位时已累加
         await store.addLog('warning', `管理员登录失败 [IP: ${ip}]`);
         return json({ success: false, message: '密码错误' });
       }
@@ -285,7 +326,7 @@ export default {
           const { telegram } = body.data;
           const settings = await keys.decryptSettings(await store.getAllSettings());
           // 前端拿到的是掩码 token，测试时若未重填则回落到库中真实配置
-          const result = await new Notifier(settings).sendTestTelegram(sanitizeOverride(telegram, ['token', 'proxy_pass']));
+          const result = await new Notifier(settings).sendTestTelegram(sanitizeOverride(telegram, ['token', 'proxy_pass', 'proxy_url']));
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'send_test_webhook': {
@@ -304,7 +345,7 @@ export default {
           if (!body.ok) return json(BAD_JSON_BODY, 400);
           const { bark } = body.data;
           const settings = await keys.decryptSettings(await store.getAllSettings());
-          const result = await new Notifier(settings).sendTestBark(sanitizeOverride(bark, ['device_key']));
+          const result = await new Notifier(settings).sendTestBark(sanitizeOverride(bark, ['device_key', 'server']));
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'refresh_account': {
@@ -337,7 +378,11 @@ export default {
         }
         case 'logout': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          return json({ success: true }, 200, { 'Set-Cookie': auth.clearCookie() });
+          // 退出登录即 bump epoch：该 token 在其它设备上也无法继续使用（单管理员场景语义直觉）
+          const nextEpoch = String((parseInt(epoch, 10) || 0) + 1);
+          await store.saveSetting('session_epoch', nextEpoch);
+          await store.addLog('info', '管理员已退出登录');
+          return json({ success: true }, 200, { 'Set-Cookie': auth.clearCookie(isSecure) });
         }
         default:
           return json({ error: 'Not Found', message: `Unknown action: ${action}` }, 404);
@@ -425,7 +470,7 @@ async function serveAsset(env: Env, request: Request): Promise<Response | null> 
   return null;
 }
 
-async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> {
+export async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> {
   const settings = await store.getAllSettings();
   const accounts = await store.getAccounts();
 
@@ -461,7 +506,8 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
         token: maskSecret(await keys.decrypt(settings['notify_tg_token'])),
         chat_id: settings['notify_tg_chat_id'] || '',
         proxy_type: settings['notify_tg_proxy_type'] || 'none',
-        proxy_url: settings['notify_tg_proxy_url'] || '',
+        // 已纳入加密清单：解密后只回显掩码，留空/保持掩码保存即不修改
+        proxy_url: maskSecret(await keys.decrypt(settings['notify_tg_proxy_url'])),
       },
       bark: {
         enabled: settings['notify_bark_enabled'] === '1',
@@ -470,11 +516,12 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
       },
       webhook: {
         enabled: settings['notify_wh_enabled'] === '1',
-        url: settings['notify_wh_url'] || '',
+        // Webhook URL/Headers/Body 常含 access_token / Authorization 等凭据：解密后只回显掩码
+        url: maskSecret(await keys.decrypt(settings['notify_wh_url'])),
         method: settings['notify_wh_method'] || 'GET',
         request_type: settings['notify_wh_request_type'] || 'JSON',
-        headers: settings['notify_wh_headers'] || '',
-        body: settings['notify_wh_body'] || '',
+        headers: maskSecret(await keys.decrypt(settings['notify_wh_headers'])),
+        body: maskSecret(await keys.decrypt(settings['notify_wh_body'])),
       },
     },
     Accounts: [],
@@ -509,7 +556,7 @@ async function getConfigForFrontend(store: Store, keys: Keystore): Promise<any> 
 }
 
 /** 首次部署升级：把存量明文密钥一次性重加密（幂等，isolate 级执行一次；无前缀即视为明文） */
-async function migrateSecretEncryption(store: Store, keys: Keystore): Promise<void> {
+export async function migrateSecretEncryption(store: Store, keys: Keystore): Promise<void> {
   const g = globalThis as any;
   if (g.__CDT_ENC_MIGRATED__) return;
   const settings = await store.getAllSettings();
@@ -533,7 +580,7 @@ async function migrateSecretEncryption(store: Store, keys: Keystore): Promise<vo
 }
 
 /** 测试接口的临时覆盖参数：掩码/空值视为未填写，交给库中配置兜底 */
-function sanitizeOverride(obj: any, secretKeys: string[]): any {
+export function sanitizeOverride(obj: any, secretKeys: string[]): any {
   const out: any = { ...(obj || {}) };
   for (const k of secretKeys) {
     const v = out[k];
@@ -574,12 +621,45 @@ async function resolveAccountSecrets(store: Store, incoming: any[], keys: Keysto
   );
 }
 
-async function saveConfig(
+function hasField(obj: any, key: string): boolean {
+  return (
+    !!obj &&
+    typeof obj === 'object' &&
+    Object.prototype.hasOwnProperty.call(obj, key) &&
+    obj[key] !== undefined &&
+    obj[key] !== null
+  );
+}
+
+/** 数值夹取：非法/缺失回落 fallback，小数四舍五入并限制在 [min, max] */
+export function clampInt(value: any, min: number, max: number, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = typeof value === 'number' ? value : parseFloat(String(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function enumField(value: any, allowed: string[], label: string): string {
+  if (typeof value !== 'string' || !allowed.includes(value)) {
+    throw new Error(`${label} 取值不合法，仅支持 ${allowed.filter((v) => v !== '').join(' / ')}`);
+  }
+  return value;
+}
+
+const SHUTDOWN_MODES = ['KeepCharging', 'StopCharging', 'Stop'];
+const THRESHOLD_ACTIONS = ['stop_and_notify', 'notify_only'];
+const MAIL_SECURE_MODES = ['ssl', 'tls', ''];
+const TG_PROXY_TYPES = ['none', 'custom', 'socks5'];
+const WEBHOOK_METHODS = ['GET', 'POST'];
+const WEBHOOK_REQUEST_TYPES = ['JSON', 'FORM'];
+
+export async function saveConfig(
   store: Store,
   data: any,
   opts: { isSetup?: boolean },
   keys: Keystore,
 ): Promise<{ passwordChanged: boolean }> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('配置格式不正确');
   const existing = await store.getAllSettings();
   const pairs: [string, string | number][] = [];
 
@@ -588,7 +668,7 @@ async function saveConfig(
   const pwd = typeof data.admin_password === 'string' ? data.admin_password.trim() : '';
   let passwordChanged = false;
   if (pwd) {
-    if (pwd.length < 4) throw new Error('管理员密码至少 4 位');
+    if (pwd.length < MIN_PASSWORD_LENGTH) throw new Error(`管理员密码至少 ${MIN_PASSWORD_LENGTH} 位`);
     const iter = parseInt(existing['pwd_iterations'] || '0', 10) || undefined;
     pairs.push(['admin_password', await hashPassword(pwd, iter)]);
     passwordChanged = true;
@@ -596,69 +676,105 @@ async function saveConfig(
     throw new Error('管理员密码不能为空');
   }
 
-  pairs.push(
-    ['traffic_threshold', data.traffic_threshold ?? 95],
-    ['enable_schedule_email', data.enable_schedule_email ? '1' : '0'],
-    ['shutdown_mode', data.shutdown_mode || 'KeepCharging'],
-    ['threshold_action', data.threshold_action || 'stop_and_notify'],
-    ['keep_alive', data.keep_alive ? '1' : '0'],
-    ['api_interval', data.api_interval ?? 600],
-    ['enable_billing', data.enable_billing ? '1' : '0'],
-    ['daily_report_enabled', data.daily_report_enabled ? '1' : '0'],
-    ['notify_keepalive_enabled', data.notify_keepalive_enabled === false ? '0' : '1'],
-    ['dry_run', data.dry_run ? '1' : '0'],
-    // 空值回落默认 23:58；非法值存空串（monitor 里 parseHHMM<0 直接跳过，不会误发）
-    ['daily_report_time', normalizeHHMM(data.daily_report_time || '23:58') || '23:58'],
-  );
+  // 合并式保存：只更新 payload 里出现的字段，未出现的保持库中原值（局部调用不会把其它开关重置为默认）
+  if (hasField(data, 'traffic_threshold')) {
+    pairs.push(['traffic_threshold', clampInt(data.traffic_threshold, 1, 100, 95)]);
+  }
+  if (hasField(data, 'enable_schedule_email')) pairs.push(['enable_schedule_email', data.enable_schedule_email ? '1' : '0']);
+  if (hasField(data, 'shutdown_mode')) {
+    pairs.push(['shutdown_mode', enumField(data.shutdown_mode, SHUTDOWN_MODES, '停机模式')]);
+  }
+  if (hasField(data, 'threshold_action')) {
+    pairs.push(['threshold_action', enumField(data.threshold_action, THRESHOLD_ACTIONS, '流量阈值动作')]);
+  }
+  if (hasField(data, 'keep_alive')) pairs.push(['keep_alive', data.keep_alive ? '1' : '0']);
+  if (hasField(data, 'api_interval')) {
+    pairs.push(['api_interval', clampInt(data.api_interval, 60, 86400, 600)]);
+  }
+  if (hasField(data, 'enable_billing')) pairs.push(['enable_billing', data.enable_billing ? '1' : '0']);
+  if (hasField(data, 'daily_report_enabled')) pairs.push(['daily_report_enabled', data.daily_report_enabled ? '1' : '0']);
+  if (hasField(data, 'notify_keepalive_enabled')) {
+    pairs.push(['notify_keepalive_enabled', data.notify_keepalive_enabled ? '1' : '0']);
+  }
+  if (hasField(data, 'dry_run')) pairs.push(['dry_run', data.dry_run ? '1' : '0']);
+  if (hasField(data, 'daily_report_time')) {
+    // 空值回落默认 23:58；非法值存默认值（monitor 里 parseHHMM<0 直接跳过，不会误发）
+    pairs.push(['daily_report_time', normalizeHHMM(String(data.daily_report_time || '23:58')) || '23:58']);
+  }
 
-  const N = data.Notification || {};
-  pairs.push(
-    ['notify_email_enabled', N.email_enabled ? '1' : '0'],
-    ['notify_email', N.email || ''],
-    ['notify_host', N.host || ''],
-    ['notify_port', N.port ?? 465],
-    ['notify_username', N.username || ''],
-    ['notify_secure', N.secure || 'ssl'],
-  );
-  const smtpPass = pickSecret(N.password);
-  if (smtpPass !== null) pairs.push(['notify_password', await keys.encrypt(smtpPass)]);
+  const N = data.Notification;
+  if (N && typeof N === 'object' && !Array.isArray(N)) {
+    if (hasField(N, 'email_enabled')) pairs.push(['notify_email_enabled', N.email_enabled ? '1' : '0']);
+    if (hasField(N, 'email')) pairs.push(['notify_email', String(N.email)]);
+    if (hasField(N, 'host')) pairs.push(['notify_host', String(N.host)]);
+    if (hasField(N, 'port')) pairs.push(['notify_port', clampInt(N.port, 1, 65535, 465)]);
+    if (hasField(N, 'username')) pairs.push(['notify_username', String(N.username)]);
+    if (hasField(N, 'secure')) {
+      pairs.push(['notify_secure', enumField(String(N.secure), MAIL_SECURE_MODES, 'SMTP 加密方式')]);
+    }
+    const smtpPass = pickSecret(N.password);
+    if (smtpPass !== null) pairs.push(['notify_password', await keys.encrypt(smtpPass)]);
 
-  const tg = N.telegram || {};
-  pairs.push(
-    ['notify_tg_enabled', tg.enabled ? '1' : '0'],
-    ['notify_tg_chat_id', tg.chat_id || ''],
-    ['notify_tg_proxy_type', tg.proxy_type || 'none'],
-    ['notify_tg_proxy_url', tg.proxy_url || ''],
-  );
-  const tgToken = pickSecret(tg.token);
-  if (tgToken !== null) pairs.push(['notify_tg_token', await keys.encrypt(tgToken)]);
+    const tg = N.telegram;
+    if (tg && typeof tg === 'object' && !Array.isArray(tg)) {
+      if (hasField(tg, 'enabled')) pairs.push(['notify_tg_enabled', tg.enabled ? '1' : '0']);
+      if (hasField(tg, 'chat_id')) pairs.push(['notify_tg_chat_id', String(tg.chat_id)]);
+      if (hasField(tg, 'proxy_type')) {
+        pairs.push(['notify_tg_proxy_type', enumField(String(tg.proxy_type), TG_PROXY_TYPES, 'Telegram 代理类型')]);
+      }
+      // 反代 URL 可能含 user:pass@host：掩码/空值 = 不修改，新值加密落盘
+      const tgProxy = pickSecret(tg.proxy_url);
+      if (tgProxy !== null) pairs.push(['notify_tg_proxy_url', await keys.encrypt(tgProxy)]);
+      const tgToken = pickSecret(tg.token);
+      if (tgToken !== null) pairs.push(['notify_tg_token', await keys.encrypt(tgToken)]);
+    }
 
-  const wh = N.webhook || {};
-  pairs.push(
-    ['notify_wh_enabled', wh.enabled ? '1' : '0'],
-    ['notify_wh_url', wh.url || ''],
-    ['notify_wh_method', wh.method || 'GET'],
-    ['notify_wh_request_type', wh.request_type || 'JSON'],
-    ['notify_wh_headers', wh.headers || ''],
-    ['notify_wh_body', wh.body || ''],
-  );
+    const wh = N.webhook;
+    if (wh && typeof wh === 'object' && !Array.isArray(wh)) {
+      if (hasField(wh, 'enabled')) pairs.push(['notify_wh_enabled', wh.enabled ? '1' : '0']);
+      // Webhook URL（常含 access_token）/ Headers（常含 Authorization）/ Body 凭据：加密落盘，掩码/空值 = 不修改
+      const whUrl = pickSecret(wh.url);
+      if (whUrl !== null) pairs.push(['notify_wh_url', await keys.encrypt(whUrl)]);
+      if (hasField(wh, 'method')) {
+        pairs.push(['notify_wh_method', enumField(String(wh.method).toUpperCase(), WEBHOOK_METHODS, 'Webhook 请求方式')]);
+      }
+      if (hasField(wh, 'request_type')) {
+        pairs.push([
+          'notify_wh_request_type',
+          enumField(String(wh.request_type).toUpperCase(), WEBHOOK_REQUEST_TYPES, 'Webhook 请求类型'),
+        ]);
+      }
+      const whHeaders = pickSecret(wh.headers);
+      if (whHeaders !== null) pairs.push(['notify_wh_headers', await keys.encrypt(whHeaders)]);
+      const whBody = pickSecret(wh.body);
+      if (whBody !== null) pairs.push(['notify_wh_body', await keys.encrypt(whBody)]);
+    }
 
-  const bk = N.bark || {};
-  pairs.push(
-    ['notify_bark_enabled', bk.enabled ? '1' : '0'],
-    ['notify_bark_server', bk.server || 'https://api.day.app'],
-  );
-  const barkKey = pickSecret(bk.device_key);
-  if (barkKey !== null) pairs.push(['notify_bark_device_key', await keys.encrypt(barkKey)]);
+    const bk = N.bark;
+    if (bk && typeof bk === 'object' && !Array.isArray(bk)) {
+      if (hasField(bk, 'enabled')) pairs.push(['notify_bark_enabled', bk.enabled ? '1' : '0']);
+      if (hasField(bk, 'server')) pairs.push(['notify_bark_server', String(bk.server || 'https://api.day.app')]);
+      const barkKey = pickSecret(bk.device_key);
+      if (barkKey !== null) pairs.push(['notify_bark_device_key', await keys.encrypt(barkKey)]);
+    }
+  }
 
-  await store.saveSettings(pairs);
+  // 账号列表：只有 payload 显式带了 Accounts 才做增量同步（局部保存不碰账号）
+  let accountsToSync: any[] | null = null;
+  if (hasField(data, 'Accounts')) {
+    if (!Array.isArray(data.Accounts)) throw new Error('Accounts 必须是数组');
+    accountsToSync = data.Accounts;
+  }
+
+  if (pairs.length) await store.saveSettings(pairs);
 
   // 首次初始化时生成 API Key（加密落盘）
   if (!existing['api_key']) {
     await store.getOrCreateSetting('api_key', () => keys.encrypt('cdt_' + randomHex(24)));
   }
 
-  // 账号同步
-  await store.syncAccounts(await resolveAccountSecrets(store, data.Accounts || [], keys));
+  if (accountsToSync) {
+    await store.syncAccounts(await resolveAccountSecrets(store, accountsToSync, keys));
+  }
   return { passwordChanged };
 }

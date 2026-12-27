@@ -18,9 +18,18 @@ export const COOKIE_NAME = 'cdt_admin';
  * 是纯 CPU 活：10 万次在边缘机上约 20–30ms，会直接撞 CPU 上限（1102 错误 → 登录
  * 500）。6 万次在同样硬件上约 8–12ms，配合「5 次失败锁 15 分钟」的口令爆破防线
  * 足够；付费计划可以在面板里调高 `pwd_iterations`（新口令才生效）。
+ *
+ * 免费档 6 万次是否真的在 10ms 内无法本地实测（本地 CPU 与边缘机不同）：
+ * 部署后在免费实例上连续登录几次，用 `npx wrangler tail --format pretty` 看
+ * login 请求的 CPU 时间与是否出现 1102 / 500；若报 1102 或 CPU 贴近 10ms，
+ * 先把 `pwd_iterations` 调到 40000 再重设一次口令（新哈希按新迭代数生成），
+ * 仍不行再把这里的默认值降到 40_000–50_000（旧哈希自带迭代数，不受影响）。
+ * 本轮保守保持 60_000 不改。
  */
 export const PBKDF2_ITERATIONS = 60_000;
 export const PBKDF2_PREFIX = 'pbkdf2';
+/** 管理员口令最小长度（服务端校验；setup 与 save_config 共用） */
+export const MIN_PASSWORD_LENGTH = 10;
 
 export function toHex(buf: ArrayBuffer | Uint8Array): string {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -168,8 +177,8 @@ export class Auth {
     return `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL}${secure ? '; Secure' : ''}`;
   }
 
-  clearCookie(): string {
-    return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  clearCookie(secure = false): string {
+    return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
   }
 }
 

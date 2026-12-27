@@ -189,18 +189,31 @@ export async function sendMail(
   }
 }
 
+// 掩码前缀与前端协议一致：`********` + 后 4 位（掩码值视为「未修改」）
+const MASK_PREFIX = '********';
+
+/** 测试接口的覆盖字段：掩码/空值一律视为未提供（防止把掩码当真实值，或借此改投主机） */
+function overrideValue(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '';
+  return value.startsWith(MASK_PREFIX) ? '' : value;
+}
+
 // ==================== Telegram ====================
 
 export async function sendTelegram(text: string, cfg: NotifyConfig, override?: any): Promise<true | string> {
-  const token = override?.token || cfg['notify_tg_token'] || '';
-  const chatId = override?.chat_id || cfg['notify_tg_chat_id'] || '';
-  const proxyType = override?.proxy_type || cfg['notify_tg_proxy_type'] || 'none';
+  const tokenOverride = overrideValue(override?.token);
+  const token = tokenOverride || cfg['notify_tg_token'] || '';
+  const chatId = overrideValue(override?.chat_id) || cfg['notify_tg_chat_id'] || '';
+  const proxyType = overrideValue(override?.proxy_type) || cfg['notify_tg_proxy_type'] || 'none';
 
   if (!token || !chatId) return 'Telegram Token 或 Chat ID 为空';
 
   let url = `https://api.telegram.org/bot${token}/sendMessage`;
-  if (proxyType === 'custom' && (override?.proxy_url || cfg['notify_tg_proxy_url'])) {
-    const base = (override?.proxy_url || cfg['notify_tg_proxy_url'] || '').replace(/\/+$/, '');
+  // C12：只在同时提供了「新的真实 token」时才允许覆盖反代主机；
+  // 否则 mask 过的 token 回落库里真 token + 自定义 proxy_url 会把真 token 带路径泄漏到任意主机
+  const proxyBase = (tokenOverride ? overrideValue(override?.proxy_url) : '') || cfg['notify_tg_proxy_url'] || '';
+  if (proxyType === 'custom' && proxyBase) {
+    const base = proxyBase.replace(/\/+$/, '');
     url = `${base}/bot${token}/sendMessage`;
   }
 
@@ -221,8 +234,12 @@ export async function sendTelegram(text: string, cfg: NotifyConfig, override?: a
 // ==================== Bark ====================
 
 export async function sendBark(title: string, text: string, cfg: NotifyConfig, override?: any): Promise<true | string> {
-  const server = String(override?.server || cfg['notify_bark_server'] || 'https://api.day.app').replace(/\/+$/, '');
-  const deviceKey = override?.device_key || cfg['notify_bark_device_key'] || '';
+  const deviceKeyOverride = overrideValue(override?.device_key);
+  // 同 Telegram：覆盖 server 主机必须同时提供新的真实 device_key，否则一律用库里已存 server
+  const server = String(
+    (deviceKeyOverride ? overrideValue(override?.server) : '') || cfg['notify_bark_server'] || 'https://api.day.app',
+  ).replace(/\/+$/, '');
+  const deviceKey = deviceKeyOverride || cfg['notify_bark_device_key'] || '';
   if (!deviceKey) return 'Bark Server 或 Device Key 为空';
 
   try {
@@ -285,11 +302,16 @@ export async function sendWebhook(
   cfg: NotifyConfig,
   override?: any,
 ): Promise<true | string> {
-  const url = override?.url || cfg['notify_wh_url'] || '';
-  const method = (override?.method || cfg['notify_wh_method'] || 'GET').toUpperCase();
-  const requestType = (override?.request_type || cfg['notify_wh_request_type'] || 'JSON').toUpperCase();
-  const headersStr = override?.headers || cfg['notify_wh_headers'] || '';
-  const bodyTemplate = override?.body || cfg['notify_wh_body'] || '';
+  const urlOverride = overrideValue(override?.url);
+  const url = urlOverride || cfg['notify_wh_url'] || '';
+  const method = (overrideValue(override?.method) || cfg['notify_wh_method'] || 'GET').toUpperCase();
+  const requestType = (overrideValue(override?.request_type) || cfg['notify_wh_request_type'] || 'JSON').toUpperCase();
+  const headersOverride = overrideValue(override?.headers);
+  const bodyOverride = overrideValue(override?.body);
+  // 覆盖 URL（测试新地址）时不夹带库里已存的 headers/body（可能含 Authorization 等凭据），
+  // 只有随新 URL 一起提供的新 headers/body 才生效
+  const headersStr = headersOverride || (urlOverride ? '' : cfg['notify_wh_headers'] || '');
+  const bodyTemplate = bodyOverride || (urlOverride ? '' : cfg['notify_wh_body'] || '');
 
   if (!url) return 'Webhook URL为空';
 
