@@ -537,8 +537,12 @@ export class Store {
   }
 
   // ============ login attempts（桶式：每 IP 一行 upsert，窗口过期自动归零，无需单独清理任务） ============
-  /** 记录一次失败尝试：窗口内累加，窗口过期则从 1 重新计数（原子 upsert，并发安全） */
-  async recordLoginAttempt(ip: string): Promise<void> {
+  /**
+   * 登录尝试占位（先原子占位再校验）：窗口内原子 upsert 自增，窗口过期从 1 重新计数，
+   * 随后读回并返回占位后的计数。调用方必须在 PBKDF2 校验之前调用：并发请求各自拿到
+   * 递增后的计数，第 N+1 个直接拒绝，同一时刻最多放行阈值个校验。
+   */
+  async reserveLoginAttempt(bucket: string, windowSeconds = LOGIN_WINDOW): Promise<number> {
     const t = now();
     await this.db
       .prepare(
@@ -547,8 +551,32 @@ export class Store {
            attempts = CASE WHEN login_attempts.expires_at <= ? THEN 1 ELSE login_attempts.attempts + 1 END,
            expires_at = CASE WHEN login_attempts.expires_at <= ? THEN excluded.expires_at ELSE login_attempts.expires_at END`,
       )
-      .bind(ip, t + LOGIN_WINDOW, t, t)
+      .bind(bucket, t + windowSeconds, t, t)
       .run();
+    const row = await this.db
+      .prepare('SELECT attempts, expires_at FROM login_attempts WHERE bucket = ?')
+      .bind(bucket)
+      .first<{ attempts: number; expires_at: number }>();
+    if (!row) return 0;
+    return Number(row.expires_at) <= t ? 0 : Number(row.attempts);
+  }
+
+  /** 首启超时占位锁：INSERT OR IGNORE 原子占位；超过 ttl 的陈旧占位（上次初始化中断）可被抢占 */
+  async claimSetupLock(ttlSeconds = 60, at = now()): Promise<boolean> {
+    const ins = await this.db
+      .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('setup_lock', ?)")
+      .bind(String(at))
+      .run();
+    if (Number(ins?.meta?.changes || 0) === 1) return true;
+    const upd = await this.db
+      .prepare("UPDATE settings SET value = ? WHERE key = 'setup_lock' AND CAST(value AS INTEGER) < ?")
+      .bind(String(at), at - ttlSeconds)
+      .run();
+    return Number(upd?.meta?.changes || 0) === 1;
+  }
+
+  async releaseSetupLock(): Promise<void> {
+    await this.db.prepare("DELETE FROM settings WHERE key = 'setup_lock'").run();
   }
 
   async getRecentFailedAttempts(ip: string): Promise<number> {

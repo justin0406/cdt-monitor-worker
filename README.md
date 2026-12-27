@@ -32,9 +32,9 @@
 
 **安全**
 
-- **密钥加密落盘** — AK Secret、通知凭据、API Key、管理员密码以 AES-256-GCM 加密存于 D1
-- **登录保护** — HMAC 签名会话 Cookie + IP 失败锁定（15 分钟内 5 次）
-- **密钥掩码** — 前端只拿 `********后4位`，留空或保持掩码即表示不修改
+- **密钥加密落盘** — AK Secret、通知凭据（SMTP 密码、TG Token/反代 URL、Bark Device Key、Webhook URL/Headers/Body）、API Key 以 AES-256-GCM 加密存于 D1
+- **登录保护** — HMAC 签名会话 Cookie + 原子占位限流（单 IP 15 分钟内 5 次、全局 30 次，并发不绕过）
+- **密钥掩码** — 前端只拿 `********后4位`，留空或保持掩码即表示不修改；Webhook URL/Headers/Body 与 TG 反代 URL 同样只回显掩码
 
 **接口**
 
@@ -291,12 +291,16 @@ npx wrangler d1 execute cdt_monitor --remote --command "DELETE FROM settings WHE
 
 ## 安全说明
 
-- 敏感字段（AK Secret、SMTP 密码、Telegram Token、Bark Device Key、API Key）以 AES-256-GCM 加密存储，主密钥来自 `MASTER_KEY`，未设置时从 `SESSION_SECRET` 经 HKDF 派生
-- **管理员口令存 PBKDF2-HMAC-SHA256 哈希**（`pbkdf2$迭代数$盐$哈希`，默认 6 万次迭代，随机 16 字节盐），不可逆；旧版可逆密文在**下次登录成功时自动升级**，不需要迁移脚本。付费计划可把库里 `pwd_iterations` 调到 200000 以上（只影响新口令）
+- 敏感字段（AK Secret、SMTP 密码、Telegram Token / 反代 URL、Bark Device Key、Webhook URL / Headers / Body、API Key）以 AES-256-GCM 加密存储，主密钥来自 `MASTER_KEY`，未设置时从 `SESSION_SECRET` 经 HKDF 派生
+- **管理员口令存 PBKDF2-HMAC-SHA256 哈希**（`pbkdf2$迭代数$盐$哈希`，默认 6 万次迭代，随机 16 字节盐），不可逆；旧版可逆密文在**下次登录成功时自动升级**，不需要迁移脚本。付费计划可把库里 `pwd_iterations` 调到 200000 以上（只影响新口令）；口令最短 10 位（服务端校验）
   - 为什么是 6 万而不是 OWASP 的 60 万：Workers 免费计划单请求 CPU 只有 10ms，PBKDF2 是纯 CPU 活，迭代太高会直接撞 CPU 上限（1102 → 登录 500）。配合「5 次失败锁 15 分钟」的口令爆破防线，6 万次足够
-- 旧版本升级上来的明文数据，会在首次运行时自动重加密（幂等）
+  - **免费档实测方法（本轮保守保持 6 万未改）**：部署后在免费实例上连续登录几次，用 `npx wrangler tail --format pretty` 看 `login` 请求的 CPU 时间与是否出现 1102/500；若报 1102 或 CPU 贴近 10ms，先把 D1 的 `pwd_iterations` 调到 40000 并重设一次口令（新哈希按新迭代数生成），仍不行再把 `src/auth.ts` 默认 `PBKDF2_ITERATIONS` 降到 40000–50000（旧哈希自带迭代数，不受影响）
+- 旧版本升级上来的明文数据，会在首次运行时自动重加密（幂等）；Webhook URL/Headers/Body 与 TG 反代 URL 读路径兼容旧明文、写路径自动加密，面板只回显 `********后4位`
+- **登录限流原子化**：先原子占位（IP 桶 5 次/15 分钟 + 全局桶 30 次/15 分钟）再校验口令，并发请求各自拿到递增计数，第 6 个直接拒绝不跑 PBKDF2；登录成功清零两个桶
+- **配置保存**：服务端对 `api_interval`（60–86400）、`traffic_threshold`（1–100）、`notify_port`（1–65535）做夹取，停机模式等枚举非法直接拒绝；只更新 payload 里出现的字段（合并式保存），局部调用不会重置其它配置或清空账号
 - 会话为 HMAC 签名 Cookie（7 天有效，HttpOnly + SameSite=Lax），无服务端会话表；token 形如 `ts.epoch.uuid.sig`
-  - **epoch 机制**：库里的 `session_epoch` 计数器，**改口令或点「退出其他设备」时 +1**，所有旧 cookie 立即失效——这是无状态运行时里唯一能做「强制下线」的手段（否则只能等 7 天自然过期）。改口令时当前设备会换发一张新 epoch 的 cookie，不会把自己踢出去
+  - **epoch 机制**：库里的 `session_epoch` 计数器，**改口令、点「退出登录」或点「退出其他设备」时 +1**，所有旧 cookie 立即失效——这是无状态运行时里唯一能做「强制下线」的手段（否则只能等 7 天自然过期）。改口令时当前设备会换发一张新 epoch 的 cookie，不会把自己踢出去
+  - 首启 `setup` 用 `setup_lock` 原子占位（60 秒陈旧自动过期），并发初始化只放行一个；`clearCookie` 的 `Secure` 属性与 HTTPS 签发时一致
 - **CSRF**：带 Cookie 的写操作必须带自定义头 `X-CDT-CSRF: 1`。跨站表单/图片请求加不了自定义头，带头的跨站 fetch 会先触发预检并被同源策略挡下；前端在每个写请求上统一补这个头
 - 所有写操作只接受 POST；API 响应附带 `nosniff` / `DENY` / `no-referrer` 安全头
 - 数据存于 Cloudflare D1，**请勿公开面板地址**

@@ -95,3 +95,22 @@ test('口令哈希不能被当成可逆密文再加密一层（否则登录直�
     'admin_password 是 PBKDF2 哈希；留在加密列表里会被 migrateSecretEncryption 再包一层，isPasswordHash 认不出',
   );
 });
+
+test('C6 加密键清单包含 Webhook URL/Headers/Body 与 TG 反代 URL', async () => {
+  const { ENCRYPTED_SETTING_KEYS } = await import('../src/keystore.ts');
+  for (const key of ['notify_wh_url', 'notify_wh_headers', 'notify_wh_body', 'notify_tg_proxy_url']) {
+    assert.equal(ENCRYPTED_SETTING_KEYS.includes(key), true, `${key} 应纳入加密键清单`);
+  }
+  assert.equal(ENCRYPTED_SETTING_KEYS.includes('session_secret'), false, 'session_secret 是密钥来源自身，不能加密');
+});
+
+test('C13 clearCookie：Secure 属性与签发时保持一致；口令最小长度 10', async () => {
+  const { MIN_PASSWORD_LENGTH } = await import('../src/auth.ts');
+  assert.equal(MIN_PASSWORD_LENGTH, 10);
+  const auth = new Auth('s', '0');
+  const secure = auth.clearCookie(true);
+  const plain = auth.clearCookie();
+  assert.match(secure, /^cdt_admin=;.*Max-Age=0.*; Secure$/);
+  assert.match(plain, /^cdt_admin=;.*Max-Age=0$/);
+  assert.equal(plain.includes('Secure'), false);
+});

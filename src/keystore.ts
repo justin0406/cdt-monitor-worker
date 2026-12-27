@@ -24,6 +24,12 @@ export const ENCRYPTED_SETTING_KEYS = [
   'notify_password',
   'notify_tg_token',
   'notify_bark_device_key',
+  // Webhook URL / 自定义头 / Body 与 TG 反代 URL 常含 access_token、Authorization、
+  // user:pass@host 等凭据，和 token/device_key 同口径加密落盘；面板只回显掩码
+  'notify_wh_url',
+  'notify_wh_headers',
+  'notify_wh_body',
+  'notify_tg_proxy_url',
 ];
 
 export interface Keystore {
