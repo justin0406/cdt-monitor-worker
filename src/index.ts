@@ -6,13 +6,13 @@
  *  - 面板：HMAC 会话 Cookie（密钥来自 env.SESSION_SECRET，未配置时自动生成并存入 D1）
  *  - 外部自动化（Scriptable / 快捷指令）：GET /api/v1/status + Bearer <api_key>
  */
-import { Store } from './store';
-import { Monitor } from './monitor';
-import { Notifier } from './notify';
-import { createKeystore, isEncrypted, ENCRYPTED_SETTING_KEYS, type Keystore } from './keystore';
-import { normalizeHHMM } from './time';
-import { poolQuotaGb } from './traffic';
-import { Auth, COOKIE_NAME, hashPassword, isPasswordHash, needsPasswordUpgrade, verifyPassword, csrfOk, safeEqual } from './auth';
+import { Store } from './store.ts';
+import { Monitor } from './monitor.ts';
+import { Notifier } from './notify.ts';
+import { createKeystore, isEncrypted, ENCRYPTED_SETTING_KEYS, type Keystore } from './keystore.ts';
+import { normalizeHHMM } from './time.ts';
+import { poolQuotaGb } from './traffic.ts';
+import { Auth, COOKIE_NAME, hashPassword, isPasswordHash, needsPasswordUpgrade, verifyPassword, csrfOk, safeEqual } from './auth.ts';
 
 interface Env {
   DB: any;
@@ -56,6 +56,21 @@ function json(data: any, status = 200, extraHeaders: Record<string, string> = {}
 function clientIp(request: Request): string {
   return request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '0.0.0.0';
 }
+
+export type JsonBodyResult = { ok: true; data: any } | { ok: false };
+
+/** 统一请求体解析：非法 JSON / 非对象（null、数组、标量）一律判失败，由调用方返回 400 而不是漏成 500 */
+export async function readJson(request: Request): Promise<JsonBodyResult> {
+  try {
+    const data = await request.json();
+    if (data && typeof data === 'object' && !Array.isArray(data)) return { ok: true, data };
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+const BAD_JSON_BODY = { success: false, message: '请求体不是合法 JSON' };
 
 function randomHex(bytes = 24): string {
   const buf = new Uint8Array(bytes);
@@ -137,9 +152,10 @@ export default {
         if (store.isInitialized(settings)) {
           return json({ success: false, message: 'System already initialized' }, 403);
         }
-        const data: any = await request.json();
+        const body = await readJson(request);
+        if (!body.ok) return json(BAD_JSON_BODY, 400);
         try {
-          await saveConfig(store, data, { isSetup: true }, keys);
+          await saveConfig(store, body.data, { isSetup: true }, keys);
           const token = await auth.createSession();
           return json({ success: true }, 200, { 'Set-Cookie': auth.sessionCookie(token, isSecure) });
         } catch (e: any) {
@@ -206,18 +222,25 @@ export default {
         }
         case 'control_instance': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { id, action: act } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { id, action: act } = body.data;
           if (!id || !act) return json({ success: false, message: '参数缺失' });
-          return json(await monitor.controlInstance(id, act));
+          const normalizedAct = String(act).trim().toLowerCase();
+          if (normalizedAct !== 'start' && normalizedAct !== 'stop') {
+            return json({ success: false, message: '不支持的操作（仅支持 start / stop）' }, 400);
+          }
+          return json(await monitor.controlInstance(Number(id), normalizedAct));
         }
         case 'get_config': {
           return json(await getConfigForFrontend(store, keys));
         }
         case 'save_config': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const data = await request.json();
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
           try {
-            const { passwordChanged } = await saveConfig(store, data, {}, keys);
+            const { passwordChanged } = await saveConfig(store, body.data, {}, keys);
             if (!passwordChanged) return json({ success: true });
             // 换口令 = 所有旧会话作废；当前设备换发一张新 epoch 的 cookie，免得自己被踢下线
             const nextEpoch = String((parseInt(epoch, 10) || 0) + 1);
@@ -248,14 +271,18 @@ export default {
         }
         case 'send_test_email': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { email } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { email } = body.data;
           const settings = await keys.decryptSettings(await store.getAllSettings());
           const result = await new Notifier(settings).sendTestEmail(email || '');
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'send_test_telegram': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { telegram } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { telegram } = body.data;
           const settings = await keys.decryptSettings(await store.getAllSettings());
           // 前端拿到的是掩码 token，测试时若未重填则回落到库中真实配置
           const result = await new Notifier(settings).sendTestTelegram(sanitizeOverride(telegram, ['token', 'proxy_pass']));
@@ -263,7 +290,9 @@ export default {
         }
         case 'send_test_webhook': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { webhook } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { webhook } = body.data;
           const settings = await keys.decryptSettings(await store.getAllSettings());
           // 前端拿到的是掩码值，测试时若未重填则回落到库中真实配置（与 tg/bark 一致）
           const result = await new Notifier(settings).sendTestWebhook(sanitizeOverride(webhook || {}, ['url', 'headers', 'body']));
@@ -271,14 +300,18 @@ export default {
         }
         case 'send_test_bark': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { bark } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { bark } = body.data;
           const settings = await keys.decryptSettings(await store.getAllSettings());
           const result = await new Notifier(settings).sendTestBark(sanitizeOverride(bark, ['device_key']));
           return json({ success: result === true, message: result === true ? '' : result });
         }
         case 'refresh_account': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { id } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { id } = body.data;
           const result = await monitor.refreshAccount(Number(id));
           if (result === false) return json({ success: false, message: 'Refresh failed' });
           if (typeof result === 'object') return json(result);
@@ -291,7 +324,9 @@ export default {
         }
         case 'clear_logs': {
           if (request.method !== 'POST') return json({ success: false, message: 'Method Not Allowed' }, 405);
-          const { tab } = (await request.json()) as any;
+          const body = await readJson(request);
+          if (!body.ok) return json(BAD_JSON_BODY, 400);
+          const { tab } = body.data;
           const types = tab === 'heartbeat' ? ['heartbeat'] : ['info', 'warning', 'error'];
           await store.clearLogsByTypes(types);
           return json({ success: true });

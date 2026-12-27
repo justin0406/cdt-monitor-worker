@@ -1,13 +1,13 @@
 /**
  * 核心监控逻辑 — 对应原版 AliyunTrafficCheck.php
  */
-import type { Account, InstanceInfo } from './aliyun';
-import { AliyunClient } from './aliyun';
-import type { Keystore } from './keystore';
-import { Store, shanghaiTimeStr, shanghaiHourMinute, shanghaiMonth, shanghaiHM, shanghaiDate, fmtTime } from './store';
-import type { EventRow } from './store';
-import { Notifier } from './notify';
-import { isTimeInRange, parseHHMM } from './time';
+import type { Account, InstanceInfo } from './aliyun.ts';
+import { AliyunClient } from './aliyun.ts';
+import type { Keystore } from './keystore.ts';
+import { Store, shanghaiTimeStr, shanghaiHourMinute, shanghaiMonth, shanghaiHM, shanghaiDate, fmtTime } from './store.ts';
+import type { EventRow } from './store.ts';
+import { Notifier } from './notify.ts';
+import { isTimeInRange, parseHHMM } from './time.ts';
 import { keepaliveWindow } from './window.ts';
 import {
   judgeKeepalive,
@@ -75,9 +75,17 @@ export class Monitor {
    * 这类写操作。用来验证定时表、阈值、保活窗口配得对不对，又不怕真把机器关了。
    */
   private dryRun = false;
-  private client = new AliyunClient();
+  private client: AliyunClient;
+  private store: Store;
+  private keys: Keystore;
 
-  constructor(private store: Store, private keys: Keystore) {}
+  // 显式字段 + 可选 client 注入：node --experimental-strip-types 不支持参数属性，
+  // 注入假 client 后编排层（租约释放/手动开机/锁所有权）也能单测
+  constructor(store: Store, keys: Keystore, client?: AliyunClient) {
+    this.store = store;
+    this.keys = keys;
+    this.client = client || new AliyunClient();
+  }
 
   private async logNotificationResult(result: true | string | undefined, key: string) {
     if (result === true) {
@@ -146,18 +154,21 @@ export class Monitor {
   async monitor(): Promise<string> {
     // 互斥：cron 不排队，上一轮超 60s 会与下一轮并发。拿不到锁直接跳过本轮，
     // 数据由下一轮继续采集（宁可少采一次，也不要重复开关机/重复告警）。
-    if (!(await this.store.acquireMonitorLock())) {
+    // 锁值带 runId，释放时只清自己持有的锁（超时被抢占后不会误清下一轮的锁）。
+    const runId = crypto.randomUUID();
+    const lockHolder = await this.store.acquireMonitorLock(170, runId);
+    if (!lockHolder) {
       console.log('[monitor] 上一轮仍在执行，跳过本轮');
       return 'skipped: previous run still in progress';
     }
     try {
-      return await this.runOnce();
+      return await this.runOnce(runId);
     } finally {
-      await this.store.releaseMonitorLock().catch(() => {});
+      await this.store.releaseMonitorLock(lockHolder).catch(() => {});
     }
   }
 
-  private async runOnce(): Promise<string> {
+  private async runOnce(runId: string): Promise<string> {
     // 凭据字段解密（旧明文透传）；其余设置键原样保留
     const settings = await this.keys.decryptSettings(await this.store.getAllSettings());
     const notifier = new Notifier(settings);
@@ -206,7 +217,7 @@ export class Monitor {
       keepAlive,
       enableBilling,
       dryRun: this.dryRun,
-      runId: crypto.randomUUID(),
+      runId,
       userInterval,
       lastHeartbeat,
       minutesNow: Number(h) * 60 + Number(m),
@@ -294,7 +305,14 @@ export class Monitor {
     // 让同一台机器被下发两次开机、记两条日志。
     const holder = `${ctx.runId}#${account.id}`;
     if (!(await this.store.acquireLease(account.id, ACCOUNT_LEASE_SECONDS, holder))) {
-      await this.store.addLog('warning', `跳过本轮（该账号仍在处理中）[${account.access_key_id}]`);
+      // 日志降噪：慢账号占租约期间其余轮次每 5 分钟最多记一条 warning，不再每分钟刷屏
+      const skipKey = `lease_skip_${account.id}`;
+      const lastSkipLog = parseInt(settings[skipKey] || '0', 10) || 0;
+      if (currentTime - lastSkipLog >= 300) {
+        settings[skipKey] = String(currentTime);
+        await this.store.saveSetting(skipKey, currentTime);
+        await this.store.addLog('warning', `跳过本轮（该账号仍在处理中）[${account.access_key_id}]`);
+      }
       return `[${account.access_key_id}] skipped: lease held`;
     }
 
@@ -302,7 +320,9 @@ export class Monitor {
     // stop_mode 空则回落全局 shutdown_mode
     const thresholdGb = Number(account.threshold_gb) || 0;
     const stopMode = String(account.stop_mode || '').trim() || shutdownMode;
-    {
+    // 整个处理体包在 try/finally 里：任何一步抛错（D1 超时/通知异常/类型错误）都必须释放租约，
+    // 否则该账号会被锁 300 秒空转，期间定时开关机/熔断/保活全部失效
+    try {
       const logPrefix = `[${account.access_key_id}]`;
       const actions: string[] = [];
       let forceRefresh = false;
@@ -616,8 +636,9 @@ export class Monitor {
       if (actions.length > 0 || currentTime - lastHeartbeat >= 300) {
         await this.store.addLog('heartbeat', logLine);
       }
-      await this.store.releaseLease(account.id, holder).catch(() => {});
       return logLine;
+    } finally {
+      await this.store.releaseLease(account.id, holder).catch(() => {});
     }
   }
 
@@ -826,6 +847,11 @@ export class Monitor {
 
   /** 手动控制实例 — 对应 controlInstance */
   async controlInstance(id: number, action: string): Promise<{ success: boolean; message: string }> {
+    // 动作白名单：非 start/stop 一律拒绝，不能把任意字符串当 start 执行
+    const act = String(action || '').trim().toLowerCase();
+    if (act !== 'start' && act !== 'stop') {
+      return { success: false, message: '不支持的操作（仅支持 start / stop）' };
+    }
     const raw = await this.store.getAccountById(id);
     if (!raw) return { success: false, message: '账户配置未找到' };
     const account = await this.keys.decryptAccount(raw);
@@ -839,11 +865,11 @@ export class Monitor {
     this.dryRun = settings['dry_run'] === '1';
     if (this.dryRun) {
       // 演练模式下手动操作也拦下来：返回「没做」而不是假装成功，免得用户以为关掉了
-      await this.store.addLog('warning', `[演练] 拒绝了手动 ${action} 请求 [${account.access_key_id}]`);
+      await this.store.addLog('warning', `[演练] 拒绝了手动 ${act} 请求 [${account.access_key_id}]`);
       return { success: false, message: '当前为演练模式（DRY_RUN），不会真的下发开关机指令。' };
     }
     const keepAlive = settings['keep_alive'] === '1';
-    if (keepAlive && action.toLowerCase() === 'stop') {
+    if (keepAlive && act === 'stop') {
       // 保活只会在"开机时段内"拉起实例。若配置了定时开关机且当前不在开机时段，
       // 手动关机不会被保活撤销，应放行
       const inScheduleWindow =
@@ -857,7 +883,7 @@ export class Monitor {
 
     // 实例级停机模式优先，空则回落全局
     const stopMode = String(account.stop_mode || '').trim() || settings['shutdown_mode'] || 'KeepCharging';
-    if (action.toLowerCase() === 'stop') {
+    if (act === 'stop') {
       const applied = await this.safeStop(account, stopMode);
       if (!applied) return { success: false, message: '操作执行失败' };
       await this.store.addLog('info', `手动控制实例 [${account.access_key_id}] 执行: stop 停机模式:${applied}`);
@@ -872,7 +898,11 @@ export class Monitor {
       return { success: true, message: `指令发送成功（停机模式: ${applied}）` };
     }
     if (await this.safeStart(account)) {
+      const nowSec = Math.floor(Date.now() / 1000);
       await this.store.addLog('info', `手动控制实例 [${account.access_key_id}] 执行: start`);
+      // 与定时启动路径一致：写回 Starting + updated_at=now，让下一轮 cron 视为过渡态
+      // 高频刷新读数，而不是拿旧的 Stopped 缓存跑保活、再发一遍开机并误报保活失败
+      await this.store.updateAccountStatus(account.id, account.traffic_used, 'Starting', nowSec);
       return { success: true, message: '指令发送成功' };
     }
     return { success: false, message: '操作执行失败' };

@@ -77,3 +77,40 @@ test('释放租约：只删自己的 holder', async () => {
   assert.match(db.log[0].sql, /^DELETE FROM account_leases WHERE account_id=\? AND holder=\?/);
   assert.deepEqual(db.log[0].args, [7, 'runA#7'], '不带 holder 会替别人解锁');
 });
+
+test('监控锁：首次插入锁值带 runId，返回 holder', async () => {
+  const db = new FakeDb([1]);
+  const store = new Store(db);
+  const holder = await store.acquireMonitorLock(170, 'run1');
+  assert.match(holder, /^\d+#run1$/);
+  assert.equal(db.log.length, 1);
+  assert.match(db.log[0].sql, /^INSERT OR IGNORE INTO settings/);
+  assert.deepEqual(db.log[0].args, ['monitor_lock', holder]);
+});
+
+test('监控锁：已有锁时按 # 前时间戳判断过期并抢占，成功返回新 holder', async () => {
+  const db = new FakeDb([0, 1]);
+  const store = new Store(db);
+  const holder = await store.acquireMonitorLock(170, 'run2');
+  assert.match(holder, /^\d+#run2$/);
+  assert.equal(db.log.length, 2);
+  const upd = db.log[1];
+  assert.match(upd.sql, /^UPDATE settings SET value = \? WHERE key = \?/);
+  assert.match(upd.sql, /instr\(value, '#'\)/, '必须按 # 前的时间戳比较，兼容旧版纯数字锁值');
+  const ts = Number(holder.split('#')[0]);
+  assert.deepEqual(upd.args, [holder, 'monitor_lock', ts - 170]);
+});
+
+test('监控锁：未过期被他人持有 → 两步都 0 行，返回 null', async () => {
+  const db = new FakeDb([0, 0]);
+  const store = new Store(db);
+  assert.equal(await store.acquireMonitorLock(170, 'run3'), null);
+});
+
+test('监控锁释放：条件更新，只清自己持有的锁（超时被抢占后不清新锁）', async () => {
+  const db = new FakeDb([1]);
+  const store = new Store(db);
+  await store.releaseMonitorLock('1700000000#runA');
+  assert.match(db.log[0].sql, /^UPDATE settings SET value = '0' WHERE key = \? AND value = \?/);
+  assert.deepEqual(db.log[0].args, ['monitor_lock', '1700000000#runA']);
+});

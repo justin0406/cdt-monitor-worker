@@ -4,10 +4,15 @@
  * Telegram / Webhook: fetch 实现
  */
 
-import { fmtTime } from './store';
+import { fmtTime } from './store.ts';
 import type { Account } from './aliyun';
 
 export type NotifyConfig = Record<string, string>;
+
+/** 通知类 fetch 的统一超时（毫秒）：单个渠道挂起不能拖垮整轮 cron、拖到锁/租约过期 */
+export const NOTIFY_TIMEOUT_MS = 8000;
+/** SMTP 单步（连接/升级/读写）超时（毫秒） */
+const SMTP_TIMEOUT_MS = 20000;
 
 /** 东八区当前时间（通知正文时间戳） */
 function nowText(): string {
@@ -40,11 +45,20 @@ function foldBase64(s: string, width = 76): string {
   return lines.join('\r\n');
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${label} 超时 (${ms}ms)`)), ms)),
-  ]);
+/** SMTP 命令/邮件头输入卫生：去掉 CR/LF，杜绝命令/头注入 */
+export function sanitizeHeaderValue(value: unknown): string {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ');
+}
+
+/** 带超时的 Promise 竞速；无论成功、失败还是超时都会清理定时器 */
+export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} 超时 (${ms}ms)`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
 export async function sendMail(
@@ -60,6 +74,11 @@ export async function sendMail(
   const secure = cfg['notify_secure'] || 'ssl'; // ssl | tls | ''
 
   if (!host || !username || !password || !to) return 'SMTP 配置不完整';
+
+  const safeHost = sanitizeHeaderValue(host);
+  const safeUser = sanitizeHeaderValue(username);
+  const safeTo = sanitizeHeaderValue(to);
+  const safeSubject = sanitizeHeaderValue(subject);
 
   let socket: any = null;
   try {
@@ -78,7 +97,11 @@ export async function sendMail(
         ? ({ secureTransport: 'starttls' } as any)
         : undefined;
 
-    socket = connect({ hostname: host, port }, options);
+    socket = await withTimeout(
+      Promise.resolve().then(() => connect({ hostname: safeHost, port }, options)),
+      SMTP_TIMEOUT_MS,
+      'SMTP 连接',
+    );
 
     const decoder = new TextDecoder();
     let buf = '';
@@ -87,7 +110,7 @@ export async function sendMail(
       const reader = socket.readable.getReader();
       try {
         while (true) {
-          const chunk: any = await withTimeout<any>(reader.read(), 20000, 'SMTP 读取响应');
+          const chunk: any = await withTimeout<any>(reader.read(), SMTP_TIMEOUT_MS, 'SMTP 读取响应');
           const { value, done } = chunk;
           if (done) throw new Error('SMTP 连接被关闭');
           buf += decoder.decode(value, { stream: true });
@@ -110,7 +133,7 @@ export async function sendMail(
     const talk = async (send: string, expected: number[]): Promise<SmtpResponse[]> => {
       const writer = socket.writable.getWriter();
       try {
-        await withTimeout(writer.write(new TextEncoder().encode(send)), 20000, 'SMTP 写入');
+        await withTimeout(writer.write(new TextEncoder().encode(send)), SMTP_TIMEOUT_MS, 'SMTP 写入');
       } finally {
         writer.releaseLock();
       }
@@ -130,7 +153,7 @@ export async function sendMail(
     // STARTTLS：发命令 → 收 220 → 显式升级到 TLS（拿到新 socket）→ 在 TLS 上重新 EHLO
     if (useStartTls) {
       await talk('STARTTLS\r\n', [220]);
-      socket = await socket.startTls();
+      socket = await withTimeout(Promise.resolve().then(() => socket.startTls()), SMTP_TIMEOUT_MS, 'SMTP STARTTLS 升级');
       resp = await talk(ehlo, [250]);
     }
     void resp;
@@ -139,14 +162,14 @@ export async function sendMail(
     await talk(`${utf8ToBase64(username)}\r\n`, [334]);
     await talk(`${utf8ToBase64(password)}\r\n`, [235]);
 
-    await talk(`MAIL FROM:<${username}>\r\n`, [250]);
-    await talk(`RCPT TO:<${to}>\r\n`, [250, 251]);
+    await talk(`MAIL FROM:<${safeUser}>\r\n`, [250]);
+    await talk(`RCPT TO:<${safeTo}>\r\n`, [250, 251]);
 
     await talk('DATA\r\n', [354]);
     const headers = [
-      `From: 阿里云CDT监控 <${username}>`,
-      `To: <${to}>`,
-      `Subject: =?UTF-8?B?${utf8ToBase64(subject)}?=`,
+      `From: 阿里云CDT监控 <${safeUser}>`,
+      `To: <${safeTo}>`,
+      `Subject: =?UTF-8?B?${utf8ToBase64(safeSubject)}?=`,
       'MIME-Version: 1.0',
       'Content-Type: text/html; charset=UTF-8',
       'Content-Transfer-Encoding: base64',
@@ -186,6 +209,7 @@ export async function sendTelegram(text: string, cfg: NotifyConfig, override?: a
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ chat_id: chatId, text }),
+      signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     });
     if (resp.status !== 200) return `Telegram HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
     return true;
@@ -206,6 +230,7 @@ export async function sendBark(title: string, text: string, cfg: NotifyConfig, o
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({ device_key: deviceKey, title, body: text }),
+      signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     });
     if (resp.status !== 200) return `Bark HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
     const json: any = await resp.json().catch(() => ({}));
@@ -217,6 +242,39 @@ export async function sendBark(title: string, text: string, cfg: NotifyConfig, o
 }
 
 // ==================== Webhook ====================
+
+/**
+ * 构造 Webhook 自定义头：直接按 [k, v] 元组写入 Headers，
+ * 值里含 ": "（如 Authorization: Digest ... / 时间戳）不再被 split 截断；
+ * 过滤 CR/LF 与由运行时接管的保留头。
+ */
+export function buildCustomHeaders(headersStr: string): Headers {
+  const headers = new Headers();
+  if (!headersStr) return headers;
+  try {
+    const parsed = JSON.parse(headersStr);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [rawKey, rawVal] of Object.entries(parsed)) {
+        const key = String(rawKey).replace(/[\r\n]/g, '').trim();
+        const value = String(rawVal ?? '').replace(/[\r\n]+/g, ' ');
+        if (!key || /^(host|content-length)$/i.test(key)) continue;
+        try {
+          headers.set(key, value);
+        } catch {}
+      }
+    }
+  } catch {}
+  return headers;
+}
+
+/** 模板占位符单次替换：插入值里即使出现 #TRAFFIC# 等字面量也不会被二次替换 */
+export function fillTemplate(template: string, replacePairs: Record<string, string>, requestType: string): string {
+  return template.replace(/#(TITLE|MSG|ACCOUNT|TRAFFIC|MAX_TRAFFIC)#/g, (match) => {
+    const value = replacePairs[match];
+    if (value === undefined) return match;
+    return requestType === 'JSON' ? JSON.stringify(value).slice(1, -1) : encodeURIComponent(value);
+  });
+}
 
 export async function sendWebhook(
   text: string,
@@ -250,15 +308,7 @@ export async function sendWebhook(
     '#MAX_TRAFFIC#': maxTraffic,
   };
 
-  const customHeaders: string[] = [];
-  if (headersStr) {
-    try {
-      const parsed = JSON.parse(headersStr);
-      if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) customHeaders.push(`${k}: ${v}`);
-      }
-    } catch {}
-  }
+  const customHeaders = buildCustomHeaders(headersStr);
 
   const urlReplaced = url.replace(/#(TITLE|MSG|ACCOUNT|TRAFFIC|MAX_TRAFFIC)#/g, (m: string) => encodeURIComponent(replacePairs[m] ?? ''));
 
@@ -269,7 +319,10 @@ export async function sendWebhook(
         const payload = new URLSearchParams({ title, text, time: nowText() });
         finalUrl += '?' + payload.toString();
       }
-      const resp = await fetch(finalUrl);
+      const resp = await fetch(finalUrl, {
+        headers: customHeaders,
+        signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
+      });
       if (resp.status >= 400) return `Webhook HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
       return true;
     }
@@ -277,15 +330,10 @@ export async function sendWebhook(
     // POST
     let finalBody = '';
     if (bodyTemplate) {
-      let bodyReplaced = bodyTemplate;
-      for (const [k, v] of Object.entries(replacePairs)) {
-        const val = requestType === 'JSON' ? JSON.stringify(v).slice(1, -1) : encodeURIComponent(v);
-        bodyReplaced = bodyReplaced.split(k).join(val);
-      }
-      finalBody = bodyReplaced;
-      if (requestType === 'JSON') customHeaders.push('Content-Type: application/json');
+      finalBody = fillTemplate(bodyTemplate, replacePairs, requestType);
+      if (requestType === 'JSON') customHeaders.set('Content-Type', 'application/json');
       else if (requestType === 'FORM') {
-        customHeaders.push('Content-Type: application/x-www-form-urlencoded');
+        customHeaders.set('Content-Type', 'application/x-www-form-urlencoded');
         try {
           const decoded = JSON.parse(finalBody);
           if (decoded && typeof decoded === 'object') finalBody = new URLSearchParams(decoded).toString();
@@ -295,17 +343,18 @@ export async function sendWebhook(
       const payload = { title, text, time: nowText() };
       if (requestType === 'JSON') {
         finalBody = JSON.stringify(payload);
-        customHeaders.push('Content-Type: application/json');
+        customHeaders.set('Content-Type', 'application/json');
       } else {
         finalBody = new URLSearchParams(payload).toString();
-        customHeaders.push('Content-Type: application/x-www-form-urlencoded');
+        customHeaders.set('Content-Type', 'application/x-www-form-urlencoded');
       }
     }
 
     const resp = await fetch(urlReplaced, {
       method: 'POST',
-      headers: Object.fromEntries(customHeaders.map((h) => h.split(': '))),
+      headers: customHeaders,
       body: finalBody,
+      signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     });
     if (resp.status >= 400) return `Webhook HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`;
     return true;
@@ -363,52 +412,52 @@ export interface NotificationResult {
 }
 
 export class Notifier {
-  constructor(private cfg: NotifyConfig) {}
+  private cfg: NotifyConfig;
+
+  constructor(cfg: NotifyConfig) {
+    this.cfg = cfg;
+  }
 
   setConfig(cfg: NotifyConfig) {
     this.cfg = cfg;
   }
 
-  /** 分发所有已启用的通知渠道 */
+  /** 分发所有已启用的通知渠道（并发 + 单渠道超时，任一渠道失败不影响其它渠道） */
   async dispatch(title: string, summary: string, details: any[], type: string, textMsg: string, accountId = ''): Promise<true | string> {
-    const errors: string[] = [];
-    let attempt = 0;
-    let success = 0;
+    const tasks: { label: string; run: () => Promise<true | string> }[] = [];
 
     // Email
     if ((this.cfg['notify_email_enabled'] ?? '1') === '1' && this.cfg['notify_email']) {
-      attempt++;
       const html = renderEmailTemplate(title, summary, details, type);
-      const res = await sendMail(this.cfg, this.cfg['notify_email'], `CDT通知 - ${title}`, html);
-      if (res === true) success++;
-      else errors.push('Email: ' + res);
+      tasks.push({ label: 'Email', run: () => sendMail(this.cfg, this.cfg['notify_email'], `CDT通知 - ${title}`, html) });
     }
 
     // Telegram
     if ((this.cfg['notify_tg_enabled'] ?? '0') === '1' && this.cfg['notify_tg_token'] && this.cfg['notify_tg_chat_id']) {
-      attempt++;
-      const res = await sendTelegram(textMsg, this.cfg);
-      if (res === true) success++;
-      else errors.push('TG: ' + res);
+      tasks.push({ label: 'TG', run: () => sendTelegram(textMsg, this.cfg) });
     }
 
     // Webhook
     if ((this.cfg['notify_wh_enabled'] ?? '0') === '1' && this.cfg['notify_wh_url']) {
-      attempt++;
-      const res = await sendWebhook(textMsg, title, summary, details, accountId, this.cfg);
-      if (res === true) success++;
-      else errors.push('WH: ' + res);
+      tasks.push({ label: 'WH', run: () => sendWebhook(textMsg, title, summary, details, accountId, this.cfg) });
     }
 
     // Bark
     if ((this.cfg['notify_bark_enabled'] ?? '0') === '1' && this.cfg['notify_bark_device_key']) {
-      attempt++;
-      const res = await sendBark(title, textMsg, this.cfg);
-      if (res === true) success++;
-      else errors.push('Bark: ' + res);
+      tasks.push({ label: 'Bark', run: () => sendBark(title, textMsg, this.cfg) });
     }
 
-    if (attempt === 0) return true;
+    if (tasks.length === 0) return true;
+    // 四渠道并发：最坏耗时 = 单渠道超时上限，而不是四者相加；allSettled 保证一个渠道抛错不连累其它渠道
+    const results = await Promise.allSettled(tasks.map((t) => t.run()));
+    const errors: string[] = [];
+    let success = 0;
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      const res: true | string = r.status === 'fulfilled' ? r.value : `异常: ${String((r.reason as any)?.message || r.reason)}`;
+      if (res === true) success++;
+      else errors.push(`${tasks[i].label}: ${res}`);
+    }
     if (success === 0 && errors.length) return errors.join(' | ');
     if (errors.length) return '部分完成: ' + errors.join(' | ');
     return true;

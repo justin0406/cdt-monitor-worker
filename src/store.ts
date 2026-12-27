@@ -224,26 +224,40 @@ export class Store {
   // ============ 监控互斥锁 ============
   /** 尝试获取监控锁（CAS）。cron 不会排队，上一轮跑超 60s 时 Cloudflare 会并发调起
    *  下一轮；无锁会导致定时开关机与告警通知被重复触发。
-   *  锁值 = 持锁开始时间戳；超过 ttl 秒视为上一轮已崩溃，允许抢占。
-   *  返回 true 表示本轮拿到锁，调用方必须在 finally 里 releaseMonitorLock。 */
-  async acquireMonitorLock(ttlSeconds = 170): Promise<boolean> {
+   *  锁值 = `<开始时间戳>#<runId>`；超过 ttl 秒视为上一轮已崩溃，允许抢占。
+   *  返回锁持有者标识 holder（非空即拿到锁）；调用方必须在 finally 里
+   *  releaseMonitorLock(holder)，且只能释放自己持有的锁。 */
+  async acquireMonitorLock(ttlSeconds = 170, runId?: string): Promise<string | null> {
     const t = now();
+    const holder = `${t}#${runId || crypto.randomUUID()}`;
     // 首次插入：只在键不存在时成功
     const ins = await this.db
       .prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
-      .bind('monitor_lock', String(t))
+      .bind('monitor_lock', holder)
       .run();
-    if (Number(ins?.meta?.changes || 0) === 1) return true;
-    // 已有锁：仅当已过期时抢占（单条 UPDATE，条件在 SQL 内判定，天然原子）
+    if (Number(ins?.meta?.changes || 0) === 1) return holder;
+    // 已有锁：仅当已过期时抢占（单条 UPDATE，条件在 SQL 内判定，天然原子）。
+    // 新锁值带 `#runId`，先取 `#` 前的时间戳比较；兼容旧版纯数字锁值。
     const upd = await this.db
-      .prepare('UPDATE settings SET value = ? WHERE key = ? AND CAST(value AS INTEGER) < ?')
-      .bind(String(t), 'monitor_lock', t - ttlSeconds)
+      .prepare(
+        `UPDATE settings SET value = ? WHERE key = ? AND (
+          CASE WHEN instr(value, '#') > 0
+            THEN CAST(substr(value, 1, instr(value, '#') - 1) AS INTEGER)
+            ELSE CAST(value AS INTEGER)
+          END
+        ) < ?`,
+      )
+      .bind(holder, 'monitor_lock', t - ttlSeconds)
       .run();
-    return Number(upd?.meta?.changes || 0) === 1;
+    return Number(upd?.meta?.changes || 0) === 1 ? holder : null;
   }
 
-  async releaseMonitorLock(): Promise<void> {
-    await this.db.prepare("UPDATE settings SET value = '0' WHERE key = ?").bind('monitor_lock').run();
+  /** 条件释放：超时被下一轮抢占后，旧持有者不能把新持有者的锁清掉 */
+  async releaseMonitorLock(holder: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE settings SET value = '0' WHERE key = ? AND value = ?")
+      .bind('monitor_lock', holder)
+      .run();
   }
 
   isInitialized(settings: Record<string, string>): boolean {

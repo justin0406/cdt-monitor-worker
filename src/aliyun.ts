@@ -1,4 +1,4 @@
-import { sumPoolTraffic, trafficDetails } from './traffic';
+import { sumPoolTraffic, trafficDetails } from './traffic.ts';
 
 /**
  * 阿里云 RPC 风格 OpenAPI 客户端 (Workers 版)

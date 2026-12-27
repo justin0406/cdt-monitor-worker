@@ -44,7 +44,8 @@ export function trafficDetails(result: any): any[] {
  * 返回 null 表示读数不可用，**绝不能当成 0**：
  * - 明细为空：接口正常但没数据（月末清零、地域未开通 CDT 统计）
  * - 缺 region：分不清落在哪个池，相加就是错账
- * - 同池无明细但分页未取全：可能在被截断的那几页
+ * - 分页未取全（`complete=false`）：已匹配到的同池明细也只是部分和，
+ *   剩余页里可能还有同池流量，宁可本轮不写库也不能静默少算
  *
  * `complete=false` 由调用方在 NextToken 续拉未完成时传入。
  */
@@ -56,16 +57,14 @@ export function sumPoolTraffic(
   if (!Array.isArray(details) || details.length === 0) return null;
   const region = String(regionId || '').trim();
   if (!region) return null;
+  if (!complete) return null;
 
   const pool = poolOf(region);
   let bytes = 0;
-  let matched = 0;
   for (const detail of details) {
     const detailRegion = String(detail?.BusinessRegionId || detail?.RegionId || '').trim();
     if (!detailRegion || poolOf(detailRegion) !== pool) continue;
     bytes += Number(detail?.Traffic || 0) || 0;
-    matched++;
   }
-  if (matched === 0 && !complete) return null;
   return bytes / 1024 ** 3;
 }

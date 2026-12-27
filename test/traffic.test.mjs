@@ -66,6 +66,18 @@ test('sumPoolTraffic：同池无明细且分页未取全 → null；取全 → 0
   assert.equal(sumPoolTraffic(details, 'cn-hangzhou', true), 0);
 });
 
+test('sumPoolTraffic：分页未取全时，即使已匹配到同池明细也返回 null（不返回部分和）', () => {
+  const details = [
+    { BusinessRegionId: 'cn-hangzhou', Traffic: 1 * GB },
+    { BusinessRegionId: 'ap-southeast-1', Traffic: 50 * GB },
+  ];
+  assert.equal(sumPoolTraffic(details, 'cn-shanghai', false), null);
+  assert.equal(sumPoolTraffic(details, 'ap-southeast-1', false), null);
+  // 取全后正常返回同池合计
+  assert.equal(sumPoolTraffic(details, 'cn-shanghai', true), 1);
+  assert.equal(sumPoolTraffic(details, 'ap-southeast-1', true), 50);
+});
+
 test('sumPoolTraffic：兼容 RegionId 字段与脏数据', () => {
   const details = [
     { RegionId: 'cn-shenzhen', Traffic: GB / 2 },
