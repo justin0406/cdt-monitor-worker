@@ -19,6 +19,9 @@ export interface Db {
 
 const now = () => Math.floor(Date.now() / 1000);
 
+/** 当前 schema 版本：与 settings.schema_version 比对，命中即跳过全部 DDL */
+export const SCHEMA_VERSION = '1';
+
 /** 登录失败锁定窗口（秒）：15 分钟 5 次 */
 const LOGIN_WINDOW = 900;
 
@@ -133,40 +136,57 @@ export class Store {
     this.db = db;
   }
 
-  /** 幂等建表（isolate 级缓存，成功后才标记，失败下次请求自动重试） */
+  /** 幂等建表：schema_version 快路径（1 次 D1 读）+ 首次/升级时的单次 batch DDL（1 次 D1 往返） */
   async ensureSchema(): Promise<void> {
     const g = globalThis as any;
     if (g.__CDT_SCHEMA_READY__) return;
+
+    // 快路径：版本已是最新直接返回；原来每个冷 isolate 都要串行发 23–27 次 D1 往返
+    let currentVersion: string | null = null;
+    try {
+      const row = await this.db
+        .prepare('SELECT value FROM settings WHERE key = ?')
+        .bind('schema_version')
+        .first<{ value: string }>();
+      currentVersion = row?.value ?? null;
+    } catch (_) {
+      // settings 表还不存在（全新库）：走下面的完整建表
+      currentVersion = null;
+    }
+    if (currentVersion === SCHEMA_VERSION) {
+      g.__CDT_SCHEMA_READY__ = true;
+      return;
+    }
+
+    const statements: string[] = [];
     // 旧版行式 login_attempts (id/ip/attempt_time) → 桶式结构：
     // 检测到旧列则整体重建（丢失的最多是一个 15 分钟锁定窗口，可接受）
     const cols = await this.db.prepare('PRAGMA table_info(login_attempts)').all<any>();
     if (Array.isArray(cols?.results) && cols.results.length > 0 && !cols.results.some((c: any) => c.name === 'bucket')) {
-      await this.db.prepare('DROP INDEX IF EXISTS idx_login_ip_time').run();
-      await this.db.prepare('DROP TABLE login_attempts').run();
+      statements.push('DROP INDEX IF EXISTS idx_login_ip_time', 'DROP TABLE login_attempts');
     }
-    // 逐条执行（D1 对 DDL 的 batch 支持不保证，逐条最稳）
-    for (const sql of SCHEMA_STATEMENTS) {
-      await this.db.prepare(sql).run();
-    }
+    statements.push(...SCHEMA_STATEMENTS);
     // 老库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
-    // 缺列会让 syncAccounts 的 INSERT 直接报错（整轮配置保存失败）
-    await this.ensureColumns('accounts', {
-      threshold_gb: 'REAL DEFAULT 0',
-      stop_mode: "TEXT DEFAULT ''",
-      stopped_mode: "TEXT DEFAULT ''",
-      public_ip: "TEXT DEFAULT ''",
-    });
-    g.__CDT_SCHEMA_READY__ = true;
-  }
-
-  /** 幂等补列：PRAGMA 读现有列，只 ALTER 缺的那些（SQLite 不支持 ADD COLUMN IF NOT EXISTS） */
-  private async ensureColumns(table: string, columns: Record<string, string>): Promise<void> {
-    const info = await this.db.prepare(`PRAGMA table_info(${table})`).all<any>();
-    const existing = new Set((info?.results || []).map((c: any) => String(c.name)));
-    for (const [name, decl] of Object.entries(columns)) {
-      if (existing.has(name)) continue;
-      await this.db.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`).run();
+    // 缺列会让 syncAccounts 的 INSERT 直接报错（整轮配置保存失败）。
+    // 只在表已存在（PRAGMA 有结果）时补，全新库建表语句里已含这些列。
+    const accountInfo = await this.db.prepare('PRAGMA table_info(accounts)').all<any>();
+    const existingColumns = new Set((accountInfo?.results || []).map((c: any) => String(c.name)));
+    if (existingColumns.size > 0) {
+      const migrations: Record<string, string> = {
+        threshold_gb: 'REAL DEFAULT 0',
+        stop_mode: "TEXT DEFAULT ''",
+        stopped_mode: "TEXT DEFAULT ''",
+        public_ip: "TEXT DEFAULT ''",
+      };
+      for (const [name, decl] of Object.entries(migrations)) {
+        if (existingColumns.has(name)) continue;
+        statements.push(`ALTER TABLE accounts ADD COLUMN ${name} ${decl}`);
+      }
     }
+    statements.push(`INSERT OR REPLACE INTO settings (key, value) VALUES ('schema_version', '${SCHEMA_VERSION}')`);
+    // 单次 batch 执行全部 DDL + 补列 + 版本号（一次往返；D1 batch 在事务中顺序执行）
+    await this.db.batch(statements.map((sql) => this.db.prepare(sql)));
+    g.__CDT_SCHEMA_READY__ = true;
   }
 
   // ============ settings ============
@@ -252,12 +272,22 @@ export class Store {
     return Number(upd?.meta?.changes || 0) === 1 ? holder : null;
   }
 
-  /** 条件释放：超时被下一轮抢占后，旧持有者不能把新持有者的锁清掉 */
-  async releaseMonitorLock(holder: string): Promise<void> {
-    await this.db
+  /** 条件释放：超时被下一轮抢占后，旧持有者不能把新持有者的锁清掉。
+   *  传入 lastRunAt 时把「释放锁 + 写 last_monitor_run」合并为一次 batch（同一往返）。 */
+  async releaseMonitorLock(holder: string, lastRunAt?: number): Promise<void> {
+    const release = this.db
       .prepare("UPDATE settings SET value = '0' WHERE key = ? AND value = ?")
-      .bind('monitor_lock', holder)
-      .run();
+      .bind('monitor_lock', holder);
+    if (lastRunAt === undefined) {
+      await release.run();
+      return;
+    }
+    await this.db.batch([
+      release,
+      this.db
+        .prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
+        .bind('last_monitor_run', String(lastRunAt)),
+    ]);
   }
 
   isInitialized(settings: Record<string, string>): boolean {
@@ -462,23 +492,21 @@ export class Store {
 
   // ============ 按行租约 ============
   /**
-   * 抢占一台机器的处理权。D1 没有「条件返回」，用两步都幂等的写法：
-   *   1) UPDATE … WHERE expires_at < now —— 过期的旧租约可以被抢；
-   *   2) INSERT OR IGNORE —— 还没有行时建一个。
-   * 两步的 changes 任一为 1 即视为抢到；都为 0 说明别人正持有且没过期。
+   * 抢占一台机器的处理权：单条 upsert（INSERT … ON CONFLICT DO UPDATE … WHERE expires_at < now）。
+   * 还没有行 → 插入成功；已有行且已过期 → 更新成功；别人正持有且未过期 → WHERE 不成立，0 行。
+   * meta.changes > 0 即抢到（原来 UPDATE + INSERT OR IGNORE 两步写，现在一条语句）。
    */
   async acquireLease(accountId: number, ttlSeconds: number, holder: string, at = now()): Promise<boolean> {
     const expires = at + Math.max(30, ttlSeconds);
-    const upd = await this.db
-      .prepare('UPDATE account_leases SET expires_at=?, holder=? WHERE account_id=? AND expires_at<?')
-      .bind(expires, holder, accountId, at)
+    const res = await this.db
+      .prepare(
+        `INSERT INTO account_leases (account_id, expires_at, holder) VALUES (?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET expires_at = excluded.expires_at, holder = excluded.holder
+         WHERE account_leases.expires_at < ?`,
+      )
+      .bind(accountId, expires, holder, at)
       .run();
-    if (Number(upd?.meta?.changes || 0) > 0) return true;
-    const ins = await this.db
-      .prepare('INSERT OR IGNORE INTO account_leases (account_id, expires_at, holder) VALUES (?, ?, ?)')
-      .bind(accountId, expires, holder)
-      .run();
-    return Number(ins?.meta?.changes || 0) > 0;
+    return Number(res?.meta?.changes || 0) > 0;
   }
 
   /** 只释放自己持有的租约：别人抢走（并发超时）后不能替对方解锁 */

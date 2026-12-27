@@ -74,13 +74,23 @@ async function hmacSha1(key: string, data: string): Promise<string> {
   return btoa(String.fromCharCode(...new Uint8Array(sig)));
 }
 
+/**
+ * RPC 单次调用最多尝试次数（首试 + 1 次重试）。
+ * Workers 免费档每次 invocation 只有 50 个子请求；重试过深会在阿里云抖动时把整轮打爆，
+ * 宁可本轮记失败交给 monitor 的 fail_/backoff_ 机制下一轮再试（5 分钟退避）。
+ */
+export const RPC_MAX_ATTEMPTS = 2;
+
+/** 单轮最多拉取的分页数：每页一次 rpc（≤ RPC_MAX_ATTEMPTS 次 fetch），未取全按读数不可用处理 */
+export const TRAFFIC_MAX_PAGES = 2;
+
 /** 指数退避重试（对应原版 executeWithRetry） */
-async function executeWithRetry<T>(
+export async function executeWithRetry<T>(
   fn: () => Promise<T>,
-  maxRetries = 3,
+  maxAttempts = RPC_MAX_ATTEMPTS,
 ): Promise<T> {
   let lastErr: unknown;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       return await fn();
     } catch (e: any) {
@@ -91,7 +101,7 @@ async function executeWithRetry<T>(
       if (!isThrottling && e?.statusCode !== 429 && (e?.statusCode >= 400 && e?.statusCode < 500)) {
         throw e;
       }
-      if (attempt < maxRetries - 1) {
+      if (attempt < maxAttempts - 1) {
         const base = Math.pow(2, attempt + 1) * 1000;
         const wait = base + Math.random() * 500;
         await new Promise((r) => setTimeout(r, wait));
@@ -194,8 +204,9 @@ export class AliyunClient {
     const details: any[] = [];
     let token: string | undefined;
     let complete = false;
-    // 明细按地域拆分，单页大小不定；一个账号的全部地域 5 页足够覆盖
-    for (let page = 0; page < 5; page++) {
+    // 明细按地域拆分：单轮最多 TRAFFIC_MAX_PAGES 页（预算约束），超过即 complete=false
+    // → sumPoolTraffic 返回 null（读数不可用，不写库、不把部分和当总量）
+    for (let page = 0; page < TRAFFIC_MAX_PAGES; page++) {
       const query: Record<string, string | number> = {};
       if (token) query.NextToken = token;
       const result = await this.rpc(

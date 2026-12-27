@@ -326,3 +326,28 @@ test('C6 存量明文自动迁移：webhook/proxy 字段首次加密、幂等、
     delete globalThis.__CDT_ENC_MIGRATED__;
   }
 });
+
+test('C18 安全响应头：Worker JSON 与静态资源均带 HSTS / nosniff / Permissions-Policy', async () => {
+  const { SECURITY_HEADERS } = await import('../src/index.ts');
+  assert.equal(SECURITY_HEADERS['Strict-Transport-Security'], 'max-age=31536000');
+  assert.equal(SECURITY_HEADERS['X-Content-Type-Options'], 'nosniff');
+  assert.equal(SECURITY_HEADERS['X-Frame-Options'], 'DENY');
+  assert.equal(SECURITY_HEADERS['Permissions-Policy'], 'geolocation=(), microphone=(), camera=()');
+
+  const { readFileSync } = await import('node:fs');
+  const headers = readFileSync(new URL('../static/_headers', import.meta.url), 'utf8');
+  assert.match(headers, /Strict-Transport-Security: max-age=31536000/);
+  assert.match(headers, /X-Content-Type-Options: nosniff/);
+});
+
+test('C18 wrangler.toml：run_worker_first 收敛为入口 + API，不再让全部静态资源唤醒 Worker', async () => {
+  const { readFileSync } = await import('node:fs');
+  const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8');
+  const m = toml.match(/run_worker_first\s*=\s*(\[[^\]]*\])/);
+  assert.ok(m, 'run_worker_first 应为数组形式');
+  const patterns = JSON.parse(m[1]);
+  assert.ok(patterns.includes('/'), '页面入口与 ?action= 查询走 Worker');
+  assert.ok(patterns.includes('/index.html'));
+  assert.ok(patterns.includes('/api/v1/*'));
+  assert.equal(patterns.length, 3);
+});

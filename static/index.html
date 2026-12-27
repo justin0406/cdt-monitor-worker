@@ -1226,7 +1226,7 @@
 
     <script src="vue.global.prod.js"></script>
     <script>
-        const { createApp, ref, onMounted, onUnmounted, computed } = Vue;
+        const { createApp, ref, onMounted, onUnmounted, computed, nextTick } = Vue;
 
         // 同源写请求统一带 CSRF 标记头。跨站表单/图片加不了自定义头，带头的跨站 fetch
         // 会先触发预检、被同源策略挡下——比沿途给十几个 fetch 手工加头可靠得多。
@@ -1282,7 +1282,11 @@
                 const currentChartId = ref(0);
                 const currentChartAccount = ref('');
                 let chartInstance = null;
+                let chartResizeHandler = null;
                 let currentChartData = {};
+                // 状态低频轮询（60s，仅页面可见时）与日志轮询（30s）错开，避免同时打 D1
+                let statusInterval = null;
+                let statusStartTimer = null;
 
 
 
@@ -1394,6 +1398,7 @@
                             isAdmin.value = true;
                             fetchConfig();
                             startLogPolling(); // 登录后开始轮询日志
+                            startStatusPolling(); // 状态低频轮询（60s，页面可见才拉）
                             fetchData();        // 状态接口需要登录，未登录时不再请求
                         } else {
                             loading.value = false; // 未登录时状态接口不可用，避免一直转圈
@@ -1405,7 +1410,10 @@
                     }
                 };
 
+                let statusFetching = false;
                 const fetchData = async () => {
+                    if (statusFetching) return; // 手动刷新与定时轮询不并发
+                    statusFetching = true;
                     if (statusData.value.length === 0) loading.value = true;
                     try {
                         const res = await fetch('?action=get_status');
@@ -1415,6 +1423,7 @@
                             isAdmin.value = false;
                             config.value = null;
                             stopLogPolling();
+                            stopStatusPolling();
                             showLoginModal.value = true;
                         } else if (json.error) {
                             criticalError.value = json.error;
@@ -1432,8 +1441,34 @@
                         console.error(e);
                         statusData.value = [];
                     } finally {
+                        statusFetching = false;
                         loading.value = false;
                     }
+                };
+
+                const stopStatusPolling = () => {
+                    if (statusStartTimer) {
+                        clearTimeout(statusStartTimer);
+                        statusStartTimer = null;
+                    }
+                    if (statusInterval) {
+                        clearInterval(statusInterval);
+                        statusInterval = null;
+                    }
+                };
+
+                // 登录后状态低频轮询：首次延迟 5 秒（与 30s 日志轮询错开），之后每 60 秒一次；
+                // 页面不可见时跳过，避免后台标签页白烧 D1 读配额与请求数
+                const startStatusPolling = () => {
+                    stopStatusPolling();
+                    statusStartTimer = setTimeout(() => {
+                        statusStartTimer = null;
+                        statusInterval = setInterval(() => {
+                            if (!isAdmin.value) return;
+                            if (document.visibilityState !== 'visible') return;
+                            fetchData();
+                        }, 60000);
+                    }, 5000);
                 };
 
                 const refreshSingle = async (id, index) => {
@@ -1531,14 +1566,14 @@
                         ]);
                         const json = await res.json();
                         currentChartData = json.data || {};
-                        setTimeout(() => {
-                            try {
-                                initChart();
-                                renderChart();
-                            } finally {
-                                chartLoading.value = false;
-                            }
-                        }, 100);
+                        // 等 Vue 渲染出弹窗内容再初始化图表（nextTick 替代 setTimeout(100) 的竞态等待）
+                        await nextTick();
+                        try {
+                            initChart();
+                            renderChart();
+                        } finally {
+                            chartLoading.value = false;
+                        }
 
                     } catch (e) {
                         console.error('Fetch history failed', e);
@@ -1546,13 +1581,30 @@
                     }
                 };
 
-                const initChart = () => {
-                    const dom = document.getElementById('echarts-container');
+                const removeChartResizeListener = () => {
+                    if (chartResizeHandler) {
+                        window.removeEventListener('resize', chartResizeHandler);
+                        chartResizeHandler = null;
+                    }
+                };
+
+                const disposeChart = () => {
+                    removeChartResizeListener();
                     if (chartInstance) {
                         chartInstance.dispose();
+                        chartInstance = null;
                     }
+                };
+
+                const initChart = () => {
+                    const dom = document.getElementById('echarts-container');
+                    if (!dom) return;
+                    if (chartInstance) chartInstance.dispose();
+                    removeChartResizeListener();
                     chartInstance = echarts.init(dom);
-                    window.addEventListener('resize', () => chartInstance && chartInstance.resize());
+                    // 模块级单个 resize 监听：重复 init / 关闭图表时移除旧监听，不再每开一次累积一个
+                    chartResizeHandler = () => { if (chartInstance) chartInstance.resize(); };
+                    window.addEventListener('resize', chartResizeHandler);
                 };
 
                 const switchChartMode = (mode) => {
@@ -1655,10 +1707,7 @@
 
                 const closeChart = () => {
                     showChartModal.value = false;
-                    if (chartInstance) {
-                        chartInstance.dispose();
-                        chartInstance = null;
-                    }
+                    disposeChart();
                 };
 
                 const revokeSessions = async () => {
@@ -1675,6 +1724,8 @@
                             config.value = null;
                             systemLogs.value = [];
                             stopLogPolling();
+                            stopStatusPolling();
+                            disposeChart();
                         });
                     } else {
                         showLoginModal.value = true;
@@ -1694,6 +1745,7 @@
                             passwordInput.value = '';
                             fetchConfig();
                             startLogPolling();
+                            startStatusPolling();
                             fetchData(); // 状态接口需要登录态，登录成功后立刻拉一次
                         } else {
                             alert(data.message || '登录失败');
@@ -1902,6 +1954,8 @@
 
                 onUnmounted(() => {
                     stopLogPolling();
+                    stopStatusPolling();
+                    disposeChart();
                 });
 
                 return {
