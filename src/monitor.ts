@@ -61,6 +61,36 @@ const SCHEDULE_CATCHUP_MINUTES = 30;
 /** 按行租约 TTL：比全局锁（170 秒）长一档，慢账号不会因为锁先过期就被别人重复处理 */
 const ACCOUNT_LEASE_SECONDS = 300;
 
+/** 并发池上限：同时处理的账号数。免费档 10ms CPU + 50 子请求 + 170s 锁 TTL 下，2 路并发足够 */
+export const MAX_CONCURRENT_ACCOUNTS = 2;
+
+/**
+ * 带并发上限的 allSettled：结果顺序与输入一致，单个任务失败不影响其它任务。
+ * 手写 5 行池子，不引第三方依赖（p-limit 之类）。
+ */
+export async function settleWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results: PromiseSettledResult<R>[] = new Array(items.length);
+  let next = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = { status: 'fulfilled', value: await fn(items[index], index) };
+      } catch (reason) {
+        results[index] = { status: 'rejected', reason };
+      }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 /** 单轮监控的共享上下文（循环外算一次，各账号只读） */
 interface AccountContext {
   settings: Record<string, string>;
@@ -215,8 +245,6 @@ export class Monitor {
     // "5 分钟内不记" 直接吞掉，导致 B 的心跳日志永久缺失。
     const lastHeartbeat = await this.store.getLastHeartbeatTime();
 
-    // 账号间并行：串行时 N 个账号最坏耗时叠加（单账号单轮最坏可达 60s+），
-    // 必然撞上下一分钟的 cron。并行后典型耗时约等于单个账号。
     // 各账号只写自己的 sched_/alert_/fail_/backoff_ 键，settings 对象的并发写入互不干扰。
     const ctx: AccountContext = {
       settings,
@@ -234,9 +262,12 @@ export class Monitor {
       lastHeartbeat,
       minutesNow: Number(h) * 60 + Number(m),
     };
-    // allSettled 而非 all：单账号异常不应连累其他账号（并行下 all 会让整轮结果
-    // 连同已完成的账号一起丢弃，比原串行更糟）
-    const results = await Promise.allSettled(accounts.map((account) => this.processAccount(account, ctx)));
+    // 账号间有限并发（MAX_CONCURRENT_ACCOUNTS）：全并发会让子请求/CPU 预算随账号数线性膨胀；
+    // 串行又会让 N 个账号最坏耗时叠加。并发池 2 + 每账号子请求有上限，免费档才不会触顶。
+    // settleWithConcurrency 保留 allSettled 语义：单账号异常不连累其他账号，结果顺序与输入一致。
+    const results = await settleWithConcurrency(accounts, MAX_CONCURRENT_ACCOUNTS, (account) =>
+      this.processAccount(account, ctx),
+    );
     const logs: string[] = [];
     for (let i = 0; i < results.length; i++) {
       const r = results[i];

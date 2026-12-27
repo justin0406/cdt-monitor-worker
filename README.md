@@ -264,6 +264,33 @@ Vue/ECharts 直接取官方 dist 文件放进来。升级时整文件替换，�
 | 账单缓存 | 90 天 |
 | 登录失败计数 | 窗口过期即清理（15 分钟） |
 
+**免费额度预算（子请求 / CPU / 账号数上限）**
+
+Workers 免费档每次 invocation 只有 **50 个子请求** 和 **10ms CPU**（D1 绑定调用不计子请求，但受 D1 免费配额约束：读 500 万行/天、写 10 万行/天）。为了让阿里云抖动或多账号时整轮 cron 不被 `Too many subrequests` 打崩，代码里做了三道硬预算：
+
+| 预算 | 常量（`src/aliyun.ts` / `src/monitor.ts`） | 说明 |
+|---|---|---|
+| RPC 重试 ≤ 2 次 | `RPC_MAX_ATTEMPTS = 2`（首试 + 1 次重试） | 失败交给 `fail_`/`backoff_` 机制下一轮（5 分钟退避）再试，不在同轮里耗配额 |
+| 分页 ≤ 2 页 | `TRAFFIC_MAX_PAGES = 2` | `NextToken` 第 2 页还没取完 → `complete=false` → 读数不可用（保持旧值），不返回部分和 |
+| 账号并发池 ≤ 2 | `MAX_CONCURRENT_ACCOUNTS = 2` | `settleWithConcurrency` 固定 2 路并发、保留 allSettled 语义 |
+
+单账号单轮最坏子请求账（用于估算账号上限）：
+
+| 场景 | fetch 子请求 | 备注 |
+|---|---:|---|
+| 常规采集 | ≤ 8 | `getTraffic` 2 页 × 2 次尝试 = 4；`getInstance` 含失败回查 1 次（2 次调用 × 2 次尝试）= 4 |
+| 6 小时一次的费用缓存预热 | +2 | 余额 + 账单，仅 `enable_billing=1` 且缓存过期时 |
+| 触发一次开关机动作 | +2~6 | `start/stop` 2 次尝试；`stop` 瞬态回查 `getInstance` 最多 +2（回退普通停机再 +2），属低频路径 |
+| 通知 | +1~4 | Email（SMTP TCP connect 计 1）+ Telegram + Webhook + Bark，仅事件/告警/日报时 |
+
+**免费档建议 ≤ 2 个账号**：2 账号最坏 ≈ 16（采集）+ 4（预热）+ 4（通知）+ 6（一次开关机）= 30 < 50，留 40% 余量；3 账号常规 ≈ 24、最坏 ≈ 40~45，已接近上限；**4 个及以上账号请用 Workers Paid**（$5/月：每次 invocation 1000 子请求、30s CPU，不再有 10ms CPU 限制）。CPU 侧同理：账号越多单轮签名/JSON 解析越重，2 账号按当前实测余量充足；若你的账号单账号 `ListCdtInternetTraffic` 明细超过 2 页，会一直判读数不可用——可调大 `TRAFFIC_MAX_PAGES`，但按「每页 +2 子请求/账号」重新核算上表。D1 日写入量估算见「运行机制 → D1 写入」，据此叠加账号数控制总额。
+
+**免费档实测方法**（部署后按此标定，别盲猜）：
+
+1. `npx wrangler tail --format pretty` 实时看日志：`[monitor]` 行、`[monitor] 账号处理异常`、`1102`、`Too many subrequests` 等异常；
+2. Dashboard → Workers & Pages → `cdt-monitor` → **Logs**（`[observability] enabled = true` 已开启）逐条看 cron invocation 的 **CPU time / Wall time / Subrequests / Outcome**；`exceededResources` 或 `1102` 即 CPU 超 10ms，子请求超限会直接以异常结束整轮；
+3. 压测路径：从 1 个账号起，观察一个「整点强制采集」分钟的 CPU/子请求；再加到 2、3 个账号重复。需要触发重试路径时，可在阿里云侧制造一次限流（或临时填错 AK 观察 4xx 立即失败不重试）；验收标准：最坏分钟内不出现 `Too many subrequests`，CPU 在 Dashboard 中稳定 < 10ms。
+
 **时区** — 所有定时逻辑按 **Asia/Shanghai** 计算（与原版 Docker 一致），与 Worker 运行所在地无关。
 
 ## 常见问题
