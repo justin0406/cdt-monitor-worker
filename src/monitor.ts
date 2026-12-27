@@ -92,7 +92,7 @@ export async function settleWithConcurrency<T, R>(
 }
 
 /** 单轮监控的共享上下文（循环外算一次，各账号只读） */
-interface AccountContext {
+export interface AccountContext {
   settings: Record<string, string>;
   notifier: Notifier;
   currentTime: number;
@@ -111,6 +111,85 @@ interface AccountContext {
   minutesNow: number;
 }
 
+/** 可注入依赖（测试/确定性）：不传时全部走真实实现 */
+export interface MonitorDeps {
+  client?: AliyunClient;
+  /** 当前 Unix 秒 */
+  now?: () => number;
+  /** 失败回查前的等待（毫秒） */
+  sleep?: (ms: number) => Promise<void>;
+  /** Asia/Shanghai 当前 HH / mm */
+  hourMinute?: () => { h: string; m: string };
+  /** 当前 Asia/Shanghai 时间字符串 HH:mm */
+  timeStr?: () => string;
+  /** 当前 Asia/Shanghai 月份 YYYY-MM */
+  month?: () => string;
+  /** 本轮 runId 生成 */
+  randomUUID?: () => string;
+  /** 通知器工厂（runOnce 内部创建） */
+  createNotifier?: (settings: Record<string, string>) => Notifier;
+}
+
+/** 单账号一轮处理的可变状态：各步骤函数共享读写，processAccount 只做编排 */
+export interface AccountRunState {
+  account: Account;
+  ctx: AccountContext;
+  actions: string[];
+  forceRefresh: boolean;
+  statusTransformed: boolean;
+  traffic: number;
+  status: string;
+  stoppedMode: string;
+  publicIp: string;
+  apiStatusLog: string;
+  lastUpdate: number;
+  /** 实例级流量阈值（GB，0 = 回落全局百分比） */
+  thresholdGb: number;
+  /** 实例级停机模式（空 = 回落全局 shutdown_mode） */
+  stopMode: string;
+  shouldCheckApi: boolean;
+  isOverThreshold: boolean;
+  trafficDesc: string;
+  usagePercent: number;
+  thresholdText: string;
+}
+
+export function createAccountRunState(account: Account, ctx: AccountContext): AccountRunState {
+  return {
+    account,
+    ctx,
+    actions: [],
+    forceRefresh: false,
+    statusTransformed: false,
+    traffic: account.traffic_used,
+    status: account.instance_status || 'Unknown',
+    stoppedMode: account.stopped_mode || '',
+    publicIp: account.public_ip || '',
+    apiStatusLog: '',
+    lastUpdate: account.updated_at || 0,
+    thresholdGb: Number(account.threshold_gb) || 0,
+    stopMode: String(account.stop_mode || '').trim() || ctx.shutdownMode,
+    shouldCheckApi: false,
+    isOverThreshold: false,
+    trafficDesc: '',
+    usagePercent: 0,
+    thresholdText: '',
+  };
+}
+
+/** 计划任务时间窗：到点后 30 分钟内都算该执行，key = 计划归属日期 + 计划时间 */
+export function schedulePlanWindow(plan: string, currentTime: number, minutesNow: number): { inWindow: boolean; key: string } {
+  const at = parseHHMM(plan);
+  if (at < 0) return { inWindow: false, key: '' };
+  const diff = (minutesNow - at + 1440) % 1440;
+  // 跨零点时该计划属于前一天（例如 23:50 的计划在 00:10 补跑）
+  const dayOffset = minutesNow < at ? -1 : 0;
+  return {
+    inWindow: diff < SCHEDULE_CATCHUP_MINUTES,
+    key: `${shanghaiDate(currentTime + dayOffset * 86400)} ${plan}`,
+  };
+}
+
 export class Monitor {
   /**
    * 演练模式（settings.dry_run）：读数照常、判断照常、通知照常，只跳过 start/stop
@@ -120,15 +199,38 @@ export class Monitor {
   private client: AliyunClient;
   private store: Store;
   private keys: Keystore;
+  private deps: MonitorDeps;
   /** 本轮最后运行时间：不在 runOnce 里单独写库，而是在 finally 释放锁时与锁清零合并成一次 batch */
   private pendingLastRun: number | null = null;
 
-  // 显式字段 + 可选 client 注入：node --experimental-strip-types 不支持参数属性，
+  // 显式字段 + 可选 client / deps 注入：node --experimental-strip-types 不支持参数属性，
   // 注入假 client 后编排层（租约释放/手动开机/锁所有权）也能单测
-  constructor(store: Store, keys: Keystore, client?: AliyunClient) {
+  constructor(store: Store, keys: Keystore, client?: AliyunClient, deps: MonitorDeps = {}) {
     this.store = store;
     this.keys = keys;
-    this.client = client || new AliyunClient();
+    this.deps = deps;
+    this.client = client || deps.client || new AliyunClient();
+  }
+
+  private nowSeconds(): number {
+    return this.deps.now ? this.deps.now() : Math.floor(Date.now() / 1000);
+  }
+
+  private hourMinute(): { h: string; m: string } {
+    return this.deps.hourMinute ? this.deps.hourMinute() : shanghaiHourMinute();
+  }
+
+  private timeStr(): string {
+    return this.deps.timeStr ? this.deps.timeStr() : shanghaiTimeStr();
+  }
+
+  private month(): string {
+    return this.deps.month ? this.deps.month() : shanghaiMonth();
+  }
+
+  private sleep(ms: number): Promise<void> {
+    if (this.deps.sleep) return this.deps.sleep(ms);
+    return new Promise((r) => setTimeout(r, ms));
   }
 
   private async logNotificationResult(result: true | string | undefined, key: string) {
@@ -199,7 +301,7 @@ export class Monitor {
     // 互斥：cron 不排队，上一轮超 60s 会与下一轮并发。拿不到锁直接跳过本轮，
     // 数据由下一轮继续采集（宁可少采一次，也不要重复开关机/重复告警）。
     // 锁值带 runId，释放时只清自己持有的锁（超时被抢占后不会误清下一轮的锁）。
-    const runId = crypto.randomUUID();
+    const runId = this.deps.randomUUID ? this.deps.randomUUID() : crypto.randomUUID();
     const lockHolder = await this.store.acquireMonitorLock(170, runId);
     if (!lockHolder) {
       console.log('[monitor] 上一轮仍在执行，跳过本轮');
@@ -221,10 +323,10 @@ export class Monitor {
   private async runOnce(runId: string): Promise<string> {
     // 凭据字段解密（旧明文透传）；其余设置键原样保留
     const settings = await this.keys.decryptSettings(await this.store.getAllSettings());
-    const notifier = new Notifier(settings);
+    const notifier = this.deps.createNotifier ? this.deps.createNotifier(settings) : new Notifier(settings);
 
-    const currentTime = Math.floor(Date.now() / 1000);
-    const { h, m } = shanghaiHourMinute();
+    const currentTime = this.nowSeconds();
+    const { h, m } = this.hourMinute();
 
     // 清理：D1 按行计费，且 pruneStats 的 DELETE 走不了索引会全表扫描，
     // 没必要每分钟跑一次，改为每小时一次（用 last_prune 游标控制）
@@ -238,7 +340,7 @@ export class Monitor {
       settings['last_prune'] = String(currentTime);
     }
 
-    const currentUserTime = shanghaiTimeStr();
+    const currentUserTime = this.timeStr();
     const threshold = parseInt(settings['traffic_threshold'] || '95', 10) || 95;
     const shutdownMode = settings['shutdown_mode'] || 'KeepCharging';
     const thresholdAction = settings['threshold_action'] || 'stop_and_notify';
@@ -321,7 +423,7 @@ export class Monitor {
     if (settings[sentKey] === dateKey) return '';
 
     const accounts = await Promise.all((await this.store.getAccounts()).map((a) => this.keys.decryptAccount(a)));
-    const billingCycle = shanghaiMonth();
+    const billingCycle = this.month();
     const result = await notifier.sendDailyReport(accounts, {
       threshold: parseInt(settings['traffic_threshold'] || '95', 10) || 95,
       billingEnabled: settings['enable_billing'] === '1',
@@ -336,382 +438,407 @@ export class Monitor {
     return `每日报告: ${dateKey} ${result === true ? '已发送' : '部分渠道失败'}`;
   }
 
-  /** 单账号一轮处理（定时 → 采集 → 熔断 → 保活 → 账单预热） */
+  /** 单账号一轮处理：租约 → 定时 → 采集 → 熔断 → 保活 → 过渡态 → 账单预热 → 心跳日志 */
   private async processAccount(account: Account, ctx: AccountContext): Promise<string> {
-    const {
-      settings,
-      notifier,
-      currentTime,
-      currentUserTime,
-      threshold,
-      shutdownMode,
-      thresholdAction,
-      keepAlive,
-      enableBilling,
-      userInterval,
-      lastHeartbeat,
-      minutesNow,
-    } = ctx;
     // 按行租约：同一台机器同一时刻只允许一个处理者。全局锁只能防「整轮重叠」，
-    // 防不住「上一轮某个慢账号还没跑完、下一轮已经进了同一个账号」——那种情况会
-    // 让同一台机器被下发两次开机、记两条日志。
+    // 防不住「上一轮某个慢账号还没跑完、下一轮已经进了同一个账号」
     const holder = `${ctx.runId}#${account.id}`;
     if (!(await this.store.acquireLease(account.id, ACCOUNT_LEASE_SECONDS, holder))) {
-      // 日志降噪：慢账号占租约期间其余轮次每 5 分钟最多记一条 warning，不再每分钟刷屏
-      const skipKey = `lease_skip_${account.id}`;
-      const lastSkipLog = parseInt(settings[skipKey] || '0', 10) || 0;
-      if (currentTime - lastSkipLog >= 300) {
-        settings[skipKey] = String(currentTime);
-        await this.store.saveSetting(skipKey, currentTime);
-        await this.store.addLog('warning', `跳过本轮（该账号仍在处理中）[${account.access_key_id}]`);
-      }
-      return `[${account.access_key_id}] skipped: lease held`;
+      return this.handleLeaseHeld(account, ctx);
     }
-
-    // 实例级策略：threshold_gb>0 用绝对 GB（多机共池时更准），否则回落全局百分比；
-    // stop_mode 空则回落全局 shutdown_mode
-    const thresholdGb = Number(account.threshold_gb) || 0;
-    const stopMode = String(account.stop_mode || '').trim() || shutdownMode;
-    // 整个处理体包在 try/finally 里：任何一步抛错（D1 超时/通知异常/类型错误）都必须释放租约，
-    // 否则该账号会被锁 300 秒空转，期间定时开关机/熔断/保活全部失效
+    const state = createAccountRunState(account, ctx);
+    // 整个处理体包在 try/finally 里：任何一步抛错都必须释放租约，否则账号被锁 300 秒空转
     try {
-      const logPrefix = `[${account.access_key_id}]`;
-      const actions: string[] = [];
-      let forceRefresh = false;
-      let statusTransformed = false;
-      let traffic = account.traffic_used;
-      let status = account.instance_status || 'Unknown';
-      let stoppedMode = account.stopped_mode || '';
-      let publicIp = account.public_ip || '';
-      let apiStatusLog = '';
-      let lastUpdate = account.updated_at || 0;
-
-      // ---- 1. 定时任务（按 Asia/Shanghai 时间）----
-      // 到点后 SCHEDULE_CATCHUP_MINUTES 分钟内都算"该执行"：cron 漏跑一两次也能补上，
-      // 去重键按"计划所属日期 + 计划时间"生成，同一天同一计划点只执行一次。
-      const planWindow = (plan: string): { inWindow: boolean; key: string } => {
-        const at = parseHHMM(plan);
-        if (at < 0) return { inWindow: false, key: '' };
-        const diff = (minutesNow - at + 1440) % 1440;
-        // 跨零点时该计划属于前一天（例如 23:50 的计划在 00:10 补跑）
-        const dayOffset = minutesNow < at ? -1 : 0;
-        return {
-          inWindow: diff < SCHEDULE_CATCHUP_MINUTES,
-          key: `${shanghaiDate(currentTime + dayOffset * 86400)} ${plan}`,
-        };
-      };
-      if (account.schedule_enabled == 1) {
-        const startPlan = account.start_time ? planWindow(account.start_time) : { inWindow: false, key: '' };
-        if (startPlan.inWindow && settings[`sched_start_${account.id}`] !== startPlan.key) {
-          const started = await this.safeStart(account);
-          if (started) {
-            actions.push('定时启动');
-            settings[`sched_start_${account.id}`] = startPlan.key;
-            await this.store.saveSetting(`sched_start_${account.id}`, startPlan.key);
-            await this.store.addLog('info', `执行定时启动 [${account.access_key_id}]`);
-            const mailRes = await notifier.notifySchedule('定时启动', account, '计划任务已触发，实例正在启动。');
-            await this.logNotificationResult(mailRes, account.access_key_id);
-            forceRefresh = true;
-            statusTransformed = true;
-          }
-        }
-        const stopPlan = account.stop_time ? planWindow(account.stop_time) : { inWindow: false, key: '' };
-        if (stopPlan.inWindow && settings[`sched_stop_${account.id}`] !== stopPlan.key) {
-          const stopRes = await this.safeStop(account, stopMode, true);
-          if (stopRes.outcome) {
-            if (stopRes.outcome === 'ok') stoppedMode = stopRes.mode;
-            actions.push(`定时停止(${stopRes.mode})`);
-            settings[`sched_stop_${account.id}`] = stopPlan.key;
-            await this.store.saveSetting(`sched_stop_${account.id}`, stopPlan.key);
-            await this.store.addLog('info', `执行定时停止 [${account.access_key_id}]`);
-            const mailRes = await notifier.notifySchedule('定时停止', account, '计划任务已触发，实例已停止。');
-            await this.logNotificationResult(mailRes, account.access_key_id);
-            forceRefresh = true;
-            statusTransformed = true;
-          }
-        }
-      }
-
-      // ---- 2. 自适应心跳 ----
-      const isTransientState = TRANSIENT_STATES.includes(status);
-      const currentInterval = isTransientState || statusTransformed ? 60 : userInterval;
-      let shouldCheckApi = forceRefresh || currentTime - lastUpdate > currentInterval;
-      const mm = shanghaiHourMinute().m;
-      if (mm === '00') shouldCheckApi = true;
-
-      // 连续失败退避：API 挂了时不能每分钟打满重试，否则更容易被阿里云限流
-      const backoffKey = `backoff_${account.id}`;
-      const failKey = `fail_${account.id}`;
-      const backoffUntil = parseInt(settings[backoffKey] || '0', 10) || 0;
-      if (!forceRefresh && currentTime < backoffUntil) shouldCheckApi = false;
-
-      let newUpdateTime = currentTime;
-
-      if (shouldCheckApi) {
-        const newTraffic = await this.safeGetTraffic(account);
-        let info = await this.safeGetInstance(account);
-        if (!info) {
-          await new Promise((r) => setTimeout(r, 500));
-          info = await this.safeGetInstance(account);
-        }
-
-        // null = 读数不可用，不能当 0 写库（会把面板与历史统计一起清零）
-        if (newTraffic === null) {
-          apiStatusLog = '流量读数不可用';
-          newUpdateTime = lastUpdate;
-        } else {
-          traffic = newTraffic;
-          apiStatusLog = '已更新';
-          await this.store.addHourlyStat(account.id, traffic);
-          await this.store.addDailyStat(account.id, traffic);
-        }
-
-        if (!info) {
-          newUpdateTime = lastUpdate;
-          apiStatusLog += '(状态Unknown)';
-        } else {
-          status = info.status;
-          stoppedMode = info.stoppedMode || stoppedMode;
-          publicIp = info.publicIp;
-          apiStatusLog += TRANSIENT_STATES.includes(info.status) ? ' [过渡态]' : ' [稳定态]';
-        }
-
-        // 失败计数 → 连续 2 次失败进入 5 分钟退避，成功则清零
-        if (newTraffic === null || !info) {
-          const fails = (parseInt(settings[failKey] || '0', 10) || 0) + 1;
-          settings[failKey] = String(fails);
-          if (fails >= 2) {
-            const until = currentTime + 300;
-            settings[backoffKey] = String(until);
-            settings[failKey] = '0';
-            await this.store.saveSettings([['backoff_' + account.id, until], ['fail_' + account.id, 0]]);
-          } else {
-            await this.store.saveSetting(failKey, fails);
-          }
-        } else if (parseInt(settings[failKey] || '0', 10)) {
-          settings[failKey] = '0';
-          await this.store.saveSetting(failKey, 0);
-        }
-
-        await this.store.updateAccountStatus(account.id, traffic, status, newUpdateTime, stoppedMode, publicIp);
-      } else {
-        const timeLeft = Math.max(0, currentInterval - (currentTime - lastUpdate));
-        apiStatusLog = currentTime < backoffUntil ? `缓存(接口退避中,${backoffUntil - currentTime}s)` : `缓存(${timeLeft}s)`;
-      }
-
-      // ---- 3. 流量熔断 ----
-      const maxTraffic = account.max_traffic;
-      const usagePercent = maxTraffic > 0 ? Math.round((traffic / maxTraffic) * 10000) / 100 : 0;
-      // 绝对阈值优先：多台机器共用一个流量池时，百分比对单机没有意义
-      const isOverThreshold = thresholdGb > 0 ? traffic >= thresholdGb : usagePercent >= threshold;
-      const thresholdText = thresholdGb > 0 ? `${thresholdGb}GB` : `${threshold}%`;
-      let trafficDesc =
-        thresholdGb > 0 ? `流量:${traffic.toFixed(2)}/${maxTraffic}GB 阈值:${thresholdText}` : `流量:${usagePercent}%`;
-      // 告警去重：超限期间只推一次，回落到阈值以下才复位（否则每 10 分钟一封邮件）
-      const alertKey = `alert_${account.id}`;
-      const alreadyAlerted = settings[alertKey] === '1';
-
-      if (isOverThreshold) {
-        trafficDesc += '[警告]';
-        // 关机动作每次刷新都尝试（实例可能被外部重新拉起），通知则只发一次
-        if (shouldCheckApi && thresholdAction === 'stop_and_notify' && !['Stopped', 'Stopping'].includes(status)) {
-          const stopRes = await this.safeStop(account, stopMode, true);
-          if (stopRes.outcome) {
-            if (stopRes.outcome === 'ok') stoppedMode = stopRes.mode;
-            actions.push(`超限关机(${stopRes.mode})`);
-            await this.store.addLog(
-              'warning',
-              `流量超限自动关机 [${account.access_key_id}] 使用率:${usagePercent}% 阈值:${thresholdText} 停机模式:${stopRes.mode}`,
-            );
-            // 演练模式不把假过渡态写进库（读数/通知仍照常走流程）
-            if (stopRes.outcome === 'ok') {
-              await this.store.updateAccountStatus(account.id, traffic, 'Stopping', currentTime, stoppedMode, publicIp);
-              status = 'Stopping';
-            }
-          }
-        }
-        if (shouldCheckApi && !alreadyAlerted) {
-          if (thresholdAction !== 'stop_and_notify') {
-            actions.push('超限告警');
-            await this.store.addLog(
-              'warning',
-              `流量超限触发告警 [${account.access_key_id}] 使用率:${usagePercent}% 阈值:${thresholdText}`,
-            );
-          }
-          settings[alertKey] = '1';
-          await this.store.saveSetting(alertKey, '1');
-          const statusText = actions.includes('超限关机') ? '超限关机' : '超限';
-          const mailRes = await notifier.sendTrafficWarning(
-            account.access_key_id,
-            traffic,
-            usagePercent,
-            statusText,
-            threshold,
-            thresholdGb > 0 ? `${thresholdGb} GB` : undefined,
-          );
-          await this.logNotificationResult(mailRes, account.access_key_id);
-        }
-      } else if (alreadyAlerted) {
-        settings[alertKey] = '0';
-        await this.store.saveSetting(alertKey, '0');
-        await this.store.addLog('info', `流量回落至阈值以下 [${account.access_key_id}] 使用率:${usagePercent}%`);
-      }
-
-      // ---- 4. 保活逻辑（判死状态机 + 事件）----
-      // 旧实现「读到 Stopped 就发一次开机、每次都通知」有三个问题：过渡态读不到就
-      // 判死、每分钟一条重复通知、拉起失败无限重试。现在改为：
-      //   - 一次连续故障只留一条事件（store.events），OK 停 OK 关；
-      //   - 确实没在跑按次数（3 次）判死，正在起按时间（480 秒）兜底；
-      //   - 拉起成功不当结果，下一轮读到 Running 才收尾并发「已恢复」；
-      //   - 窗口外/保活关闭/熔断/本轮已下发定时指令时不动手，事件静默收尾。
-      {
-        const win = keepaliveWindow(
-          { scheduleEnabled: account.schedule_enabled, startTime: account.start_time, stopTime: account.stop_time },
-          minutesNow,
-        );
-        const open = await this.store.getOpenEvent(account.id, KEEPALIVE_KIND);
-
-        // 这些情况不保活，并且把开着的异常事件静默收尾（不发通知）：
-        // 保活被关掉、流量已熔断。熔断必须单独挡住 —— 否则「保活拉起 → 熔断停机」
-        // 每分钟来回震荡一次，实例永远处于 Starting/Stopping。
-        if (!keepAlive) {
-          if (open) await this.store.closeEvent(open.id, 'done', `保活已关闭（共尝试 ${open.attempts} 次）`, currentTime);
-        } else if (isOverThreshold) {
-          if (open) await this.store.closeEvent(open.id, 'done', `流量已达阈值，暂停保活（共尝试 ${open.attempts} 次）`, currentTime);
-        } else if (!statusTransformed) {
-          const decision = judgeKeepalive({
-            now: currentTime,
-            status,
-            inWindow: win.allowed,
-            state: open ? { since: open.started_at, tries: open.attempts } : null,
-            windowSummary: win.summary,
-            triesLimit: KEEPALIVE_TRIES,
-            stallSeconds: KEEPALIVE_STALL_SECONDS,
-            graceSeconds: KEEPALIVE_GRACE_SECONDS,
-          });
-
-          if (decision.action === 'resolve') {
-            const tried = open ? open.attempts : 0;
-            if (open) {
-              await this.store.closeEvent(open.id, 'done', `${decision.reason}（共尝试 ${tried} 次）`, currentTime);
-            }
-            if (tried > 0) {
-              actions.push('保活恢复');
-              await this.store.addLog('info', `保活已恢复 [${account.access_key_id}] ${decision.reason}`);
-              const mailRes = await notifier.notifyKeepalive('recovered', account, {
-                attempts: tried,
-                detail: decision.reason,
-                window: win.summary,
-              });
-              await this.logNotificationResult(mailRes, account.access_key_id);
-            } else if (open) {
-              await this.store.addLog('info', `保活事件收尾 [${account.access_key_id}] ${decision.reason}`);
-            }
-          } else if (decision.action === 'watch') {
-            if (!open) {
-              await this.store.openEvent(account.id, KEEPALIVE_KIND, '保活中', decision.reason, currentTime);
-              await this.store.addLog('warning', `实例未运行（${status || '未知'}），开始保活观察 [${account.access_key_id}]`);
-              // 过渡态的首次观察不发通知：那多半是定时关机/别的流程刚下发的动作
-              if (!TRANSIENT_STATUS.includes(status)) {
-                const mailRes = await notifier.notifyKeepalive('started', account, {
-                  attempts: 0,
-                  detail: decision.reason,
-                  window: win.summary,
-                });
-                await this.logNotificationResult(mailRes, account.access_key_id);
-              }
-            } else {
-              await this.store.updateEvent(open.id, { detail: decision.reason }, currentTime);
-            }
-          } else if (decision.action === 'start') {
-            if (this.dryRun) {
-              // 演练模式：只记录本应下发开机，不建事件/不推进 attempts/不写 Starting 与保活时间，
-              // 否则 480 秒后会按假状态发「保活失败」通知，面板也会显示假的过渡态
-              await this.safeStart(account);
-              actions.push(decision.tries > 1 ? `保活启动(演练)#${decision.tries}` : '保活启动(演练)');
-              await this.store.addLog(
-                'warning',
-                `[演练] 跳过保活启动状态写入（第 ${decision.tries} 次）[${account.access_key_id}]`,
-              );
-            } else {
-              let eventId = open ? open.id : 0;
-              if (!eventId) {
-                eventId = await this.store.openEvent(account.id, KEEPALIVE_KIND, '保活中', decision.reason, currentTime);
-                const mailRes = await notifier.notifyKeepalive('started', account, {
-                  attempts: decision.tries,
-                  detail: decision.reason,
-                  window: win.summary,
-                });
-                await this.logNotificationResult(mailRes, account.access_key_id);
-              }
-              const started = await this.safeStart(account);
-              const startOk = started === 'ok';
-              await this.store.updateEvent(
-                eventId,
-                {
-                  attempts: decision.tries,
-                  detail: startOk
-                    ? `第 ${decision.tries} 次下发开机成功，等待就绪`
-                    : `第 ${decision.tries} 次下发开机失败`,
-                },
-                currentTime,
-              );
-              if (startOk) {
-                actions.push(decision.tries > 1 ? `保活启动#${decision.tries}` : '保活启动');
-                await this.store.addLog('info', `执行保活启动（第 ${decision.tries} 次）[${account.access_key_id}]`);
-                await this.store.updateLastKeepAlive(account.id, currentTime);
-                await this.store.updateAccountStatus(account.id, traffic, 'Starting', currentTime);
-                status = 'Starting';
-              } else {
-                apiStatusLog += ` [保活启动失败#${decision.tries}]`;
-                await this.store.addLog('warning', `保活启动失败（第 ${decision.tries} 次）[${account.access_key_id}]`);
-              }
-              if (decision.milestone) {
-                await this.store.addLog('warning', `保活里程碑：已尝试 ${decision.tries} 次 [${account.access_key_id}] ${win.summary}`);
-              }
-            }
-          } else if (decision.action === 'giveup') {
-            const tried = open ? open.attempts : decision.tries;
-            if (open) {
-              await this.store.closeEvent(open.id, 'error', `${decision.reason}（共尝试 ${tried} 次）`, currentTime);
-            }
-            actions.push('保活失败');
-            await this.store.addLog('error', `保活失败 [${account.access_key_id}] ${decision.reason}`);
-            const mailRes = await notifier.notifyKeepalive('gaveup', account, {
-              attempts: tried,
-              detail: decision.reason,
-              window: win.summary,
-            });
-            await this.logNotificationResult(mailRes, account.access_key_id);
-          }
-        }
-      }
-
-      if (statusTransformed) {
-        if (!this.dryRun) {
-          const tempStatus = actions.includes('定时启动') ? 'Starting' : 'Stopping';
-          await this.store.updateAccountStatus(account.id, traffic, tempStatus, currentTime, stoppedMode, publicIp);
-          apiStatusLog += ' -> 强制过渡态';
-        } else {
-          apiStatusLog += ' -> 演练跳过假过渡态';
-        }
-      }
-
-      // ---- 5. 费用缓存预热（每账号每 6 小时最多一次 API 调用，命中缓存则不请求）----
-      if (enableBilling) {
-        await this.safeGetBillingInfo(account, shanghaiMonth());
-      }
-
-      const actionLog = actions.length ? actions.join(', ') : '无动作';
-      const logLine = `${logPrefix} ${actionLog} | ${trafficDesc} | ${status} | ${apiStatusLog}`;
-      // 心跳日志降频：有动作立即记；无动作时 5 分钟记一条（原版每分钟记，但 D1 按行计费，降频可大幅减少读写量）
-      if (actions.length > 0 || currentTime - lastHeartbeat >= 300) {
-        await this.store.addLog('heartbeat', logLine);
-      }
-      return logLine;
+      await this.runScheduleStep(state);
+      await this.collectStep(state);
+      await this.evaluateThresholdStep(state);
+      await this.runKeepaliveStep(state);
+      await this.applyTransitionStatus(state);
+      await this.warmBillingStep(state);
+      return await this.finishAccountRun(state);
     } finally {
       await this.store.releaseLease(account.id, holder).catch(() => {});
     }
+  }
+
+  /** 租约被占：日志降噪 —— 慢账号占租约期间每 5 分钟最多记一条 warning，不再每分钟刷屏 */
+  private async handleLeaseHeld(account: Account, ctx: AccountContext): Promise<string> {
+    const { settings, currentTime } = ctx;
+    const skipKey = `lease_skip_${account.id}`;
+    const lastSkipLog = parseInt(settings[skipKey] || '0', 10) || 0;
+    if (currentTime - lastSkipLog >= 300) {
+      settings[skipKey] = String(currentTime);
+      await this.store.saveSetting(skipKey, currentTime);
+      await this.store.addLog('warning', `跳过本轮（该账号仍在处理中）[${account.access_key_id}]`);
+    }
+    return `[${account.access_key_id}] skipped: lease held`;
+  }
+
+  /** 1. 定时任务（按 Asia/Shanghai 时间）：到点后 30 分钟内都算该执行，同一计划点只执行一次 */
+  private async runScheduleStep(state: AccountRunState): Promise<void> {
+    const { account, ctx, actions } = state;
+    const { settings, currentTime, minutesNow, notifier } = ctx;
+    if (account.schedule_enabled != 1) return;
+
+    const startPlan = account.start_time
+      ? schedulePlanWindow(account.start_time, currentTime, minutesNow)
+      : { inWindow: false, key: '' };
+    if (startPlan.inWindow && settings[`sched_start_${account.id}`] !== startPlan.key) {
+      const started = await this.safeStart(account);
+      if (started) {
+        actions.push('定时启动');
+        settings[`sched_start_${account.id}`] = startPlan.key;
+        await this.store.saveSetting(`sched_start_${account.id}`, startPlan.key);
+        await this.store.addLog('info', `执行定时启动 [${account.access_key_id}]`);
+        const mailRes = await notifier.notifySchedule('定时启动', account, '计划任务已触发，实例正在启动。');
+        await this.logNotificationResult(mailRes, account.access_key_id);
+        state.forceRefresh = true;
+        state.statusTransformed = true;
+      }
+    }
+
+    const stopPlan = account.stop_time
+      ? schedulePlanWindow(account.stop_time, currentTime, minutesNow)
+      : { inWindow: false, key: '' };
+    if (stopPlan.inWindow && settings[`sched_stop_${account.id}`] !== stopPlan.key) {
+      const stopRes = await this.safeStop(account, state.stopMode, true);
+      if (stopRes.outcome) {
+        if (stopRes.outcome === 'ok') state.stoppedMode = stopRes.mode;
+        actions.push(`定时停止(${stopRes.mode})`);
+        settings[`sched_stop_${account.id}`] = stopPlan.key;
+        await this.store.saveSetting(`sched_stop_${account.id}`, stopPlan.key);
+        await this.store.addLog('info', `执行定时停止 [${account.access_key_id}]`);
+        const mailRes = await notifier.notifySchedule('定时停止', account, '计划任务已触发，实例已停止。');
+        await this.logNotificationResult(mailRes, account.access_key_id);
+        state.forceRefresh = true;
+        state.statusTransformed = true;
+      }
+    }
+  }
+
+  /** 2. 自适应心跳采集：过渡态 60s、稳态 userInterval、整点强制；连续 2 次失败退避 5 分钟 */
+  private async collectStep(state: AccountRunState): Promise<void> {
+    const { account, ctx } = state;
+    const { settings, currentTime, userInterval } = ctx;
+    const isTransientState = TRANSIENT_STATES.includes(state.status);
+    const currentInterval = isTransientState || state.statusTransformed ? 60 : userInterval;
+    let shouldCheckApi = state.forceRefresh || currentTime - state.lastUpdate > currentInterval;
+    const mm = this.hourMinute().m;
+    if (mm === '00') shouldCheckApi = true;
+
+    // 连续失败退避：API 挂了时不能每分钟打满重试，否则更容易被阿里云限流
+    const backoffKey = `backoff_${account.id}`;
+    const failKey = `fail_${account.id}`;
+    const backoffUntil = parseInt(settings[backoffKey] || '0', 10) || 0;
+    if (!state.forceRefresh && currentTime < backoffUntil) shouldCheckApi = false;
+    state.shouldCheckApi = shouldCheckApi;
+
+    if (shouldCheckApi) {
+      const newTraffic = await this.safeGetTraffic(account);
+      let info = await this.safeGetInstance(account);
+      if (!info) {
+        await this.sleep(500);
+        info = await this.safeGetInstance(account);
+      }
+
+      // null = 读数不可用，不能当 0 写库（会把面板与历史统计一起清零）
+      let newUpdateTime = currentTime;
+      if (newTraffic === null) {
+        state.apiStatusLog = '流量读数不可用';
+        newUpdateTime = state.lastUpdate;
+      } else {
+        state.traffic = newTraffic;
+        state.apiStatusLog = '已更新';
+        await this.store.addHourlyStat(account.id, state.traffic);
+        await this.store.addDailyStat(account.id, state.traffic);
+      }
+
+      if (!info) {
+        newUpdateTime = state.lastUpdate;
+        state.apiStatusLog += '(状态Unknown)';
+      } else {
+        state.status = info.status;
+        state.stoppedMode = info.stoppedMode || state.stoppedMode;
+        state.publicIp = info.publicIp;
+        state.apiStatusLog += TRANSIENT_STATES.includes(info.status) ? ' [过渡态]' : ' [稳定态]';
+      }
+
+      // 失败计数 → 连续 2 次失败进入 5 分钟退避，成功则清零
+      if (newTraffic === null || !info) {
+        const fails = (parseInt(settings[failKey] || '0', 10) || 0) + 1;
+        settings[failKey] = String(fails);
+        if (fails >= 2) {
+          const until = currentTime + 300;
+          settings[backoffKey] = String(until);
+          settings[failKey] = '0';
+          await this.store.saveSettings([['backoff_' + account.id, until], ['fail_' + account.id, 0]]);
+        } else {
+          await this.store.saveSetting(failKey, fails);
+        }
+      } else if (parseInt(settings[failKey] || '0', 10)) {
+        settings[failKey] = '0';
+        await this.store.saveSetting(failKey, 0);
+      }
+
+      await this.store.updateAccountStatus(
+        account.id,
+        state.traffic,
+        state.status,
+        newUpdateTime,
+        state.stoppedMode,
+        state.publicIp,
+      );
+    } else {
+      const timeLeft = Math.max(0, currentInterval - (currentTime - state.lastUpdate));
+      state.apiStatusLog = currentTime < backoffUntil
+        ? `缓存(接口退避中,${backoffUntil - currentTime}s)`
+        : `缓存(${timeLeft}s)`;
+    }
+  }
+
+  /** 3. 流量熔断：超限关机（每次刷新都尝试）+ 首次告警（去重，回落复位） */
+  private async evaluateThresholdStep(state: AccountRunState): Promise<void> {
+    const { account, ctx, actions } = state;
+    const { settings, currentTime, threshold, thresholdAction, notifier } = ctx;
+    const maxTraffic = account.max_traffic;
+    const usagePercent = maxTraffic > 0 ? Math.round((state.traffic / maxTraffic) * 10000) / 100 : 0;
+    // 绝对阈值优先：多台机器共用一个流量池时，百分比对单机没有意义
+    const isOverThreshold = state.thresholdGb > 0 ? state.traffic >= state.thresholdGb : usagePercent >= threshold;
+    const thresholdText = state.thresholdGb > 0 ? `${state.thresholdGb}GB` : `${threshold}%`;
+    let trafficDesc = state.thresholdGb > 0
+      ? `流量:${state.traffic.toFixed(2)}/${maxTraffic}GB 阈值:${thresholdText}`
+      : `流量:${usagePercent}%`;
+    // 告警去重：超限期间只推一次，回落到阈值以下才复位（否则每 10 分钟一封邮件）
+    const alertKey = `alert_${account.id}`;
+    const alreadyAlerted = settings[alertKey] === '1';
+    const shouldCheckApi = state.shouldCheckApi;
+
+    if (isOverThreshold) {
+      trafficDesc += '[警告]';
+      // 关机动作每次刷新都尝试（实例可能被外部重新拉起），通知则只发一次
+      if (shouldCheckApi && thresholdAction === 'stop_and_notify' && !['Stopped', 'Stopping'].includes(state.status)) {
+        const stopRes = await this.safeStop(account, state.stopMode, true);
+        if (stopRes.outcome) {
+          if (stopRes.outcome === 'ok') state.stoppedMode = stopRes.mode;
+          actions.push(`超限关机(${stopRes.mode})`);
+          await this.store.addLog(
+            'warning',
+            `流量超限自动关机 [${account.access_key_id}] 使用率:${usagePercent}% 阈值:${thresholdText} 停机模式:${stopRes.mode}`,
+          );
+          // 演练模式不把假过渡态写进库（读数/通知仍照常走流程）
+          if (stopRes.outcome === 'ok') {
+            await this.store.updateAccountStatus(account.id, state.traffic, 'Stopping', currentTime, state.stoppedMode, state.publicIp);
+            state.status = 'Stopping';
+          }
+        }
+      }
+      if (shouldCheckApi && !alreadyAlerted) {
+        if (thresholdAction !== 'stop_and_notify') {
+          actions.push('超限告警');
+          await this.store.addLog(
+            'warning',
+            `流量超限触发告警 [${account.access_key_id}] 使用率:${usagePercent}% 阈值:${thresholdText}`,
+          );
+        }
+        settings[alertKey] = '1';
+        await this.store.saveSetting(alertKey, '1');
+        const statusText = actions.includes('超限关机') ? '超限关机' : '超限';
+        const mailRes = await notifier.sendTrafficWarning(
+          account.access_key_id,
+          state.traffic,
+          usagePercent,
+          statusText,
+          threshold,
+          state.thresholdGb > 0 ? `${state.thresholdGb} GB` : undefined,
+        );
+        await this.logNotificationResult(mailRes, account.access_key_id);
+      }
+    } else if (alreadyAlerted) {
+      settings[alertKey] = '0';
+      await this.store.saveSetting(alertKey, '0');
+      await this.store.addLog('info', `流量回落至阈值以下 [${account.access_key_id}] 使用率:${usagePercent}%`);
+    }
+
+    state.trafficDesc = trafficDesc;
+    state.usagePercent = usagePercent;
+    state.isOverThreshold = isOverThreshold;
+    state.thresholdText = thresholdText;
+  }
+
+  /** 4. 保活逻辑（判死状态机 + 事件）：一次连续故障只留一条事件，最多 3 条通知 */
+  private async runKeepaliveStep(state: AccountRunState): Promise<void> {
+    const { account, ctx, actions } = state;
+    const { currentTime, minutesNow, keepAlive, notifier, dryRun } = ctx;
+    const win = keepaliveWindow(
+      { scheduleEnabled: account.schedule_enabled, startTime: account.start_time, stopTime: account.stop_time },
+      minutesNow,
+    );
+    const open = await this.store.getOpenEvent(account.id, KEEPALIVE_KIND);
+
+    // 这些情况不保活，并且把开着的异常事件静默收尾（不发通知）：
+    // 保活被关掉、流量已熔断。熔断必须单独挡住 —— 否则「保活拉起 → 熔断停机」
+    // 每分钟来回震荡一次，实例永远处于 Starting/Stopping。
+    if (!keepAlive) {
+      if (open) await this.store.closeEvent(open.id, 'done', `保活已关闭（共尝试 ${open.attempts} 次）`, currentTime);
+      return;
+    }
+    if (state.isOverThreshold) {
+      if (open) await this.store.closeEvent(open.id, 'done', `流量已达阈值，暂停保活（共尝试 ${open.attempts} 次）`, currentTime);
+      return;
+    }
+    if (state.statusTransformed) return;
+
+    const decision = judgeKeepalive({
+      now: currentTime,
+      status: state.status,
+      inWindow: win.allowed,
+      state: open ? { since: open.started_at, tries: open.attempts } : null,
+      windowSummary: win.summary,
+      triesLimit: KEEPALIVE_TRIES,
+      stallSeconds: KEEPALIVE_STALL_SECONDS,
+      graceSeconds: KEEPALIVE_GRACE_SECONDS,
+    });
+
+    if (decision.action === 'resolve') {
+      const tried = open ? open.attempts : 0;
+      if (open) {
+        await this.store.closeEvent(open.id, 'done', `${decision.reason}（共尝试 ${tried} 次）`, currentTime);
+      }
+      if (tried > 0) {
+        actions.push('保活恢复');
+        await this.store.addLog('info', `保活已恢复 [${account.access_key_id}] ${decision.reason}`);
+        const mailRes = await notifier.notifyKeepalive('recovered', account, {
+          attempts: tried,
+          detail: decision.reason,
+          window: win.summary,
+        });
+        await this.logNotificationResult(mailRes, account.access_key_id);
+      } else if (open) {
+        await this.store.addLog('info', `保活事件收尾 [${account.access_key_id}] ${decision.reason}`);
+      }
+      return;
+    }
+
+    if (decision.action === 'watch') {
+      if (!open) {
+        await this.store.openEvent(account.id, KEEPALIVE_KIND, '保活中', decision.reason, currentTime);
+        await this.store.addLog('warning', `实例未运行（${state.status || '未知'}），开始保活观察 [${account.access_key_id}]`);
+        // 过渡态的首次观察不发通知：那多半是定时关机/别的流程刚下发的动作
+        if (!TRANSIENT_STATUS.includes(state.status)) {
+          const mailRes = await notifier.notifyKeepalive('started', account, {
+            attempts: 0,
+            detail: decision.reason,
+            window: win.summary,
+          });
+          await this.logNotificationResult(mailRes, account.access_key_id);
+        }
+      } else {
+        await this.store.updateEvent(open.id, { detail: decision.reason }, currentTime);
+      }
+      return;
+    }
+
+    if (decision.action === 'start') {
+      if (dryRun) {
+        // 演练模式：只记录本应下发开机，不建事件/不推进 attempts/不写 Starting 与保活时间，
+        // 否则 480 秒后会按假状态发「保活失败」通知，面板也会显示假的过渡态
+        await this.safeStart(account);
+        actions.push(decision.tries > 1 ? `保活启动(演练)#${decision.tries}` : '保活启动(演练)');
+        await this.store.addLog(
+          'warning',
+          `[演练] 跳过保活启动状态写入（第 ${decision.tries} 次）[${account.access_key_id}]`,
+        );
+        return;
+      }
+      let eventId = open ? open.id : 0;
+      if (!eventId) {
+        eventId = await this.store.openEvent(account.id, KEEPALIVE_KIND, '保活中', decision.reason, currentTime);
+        const mailRes = await notifier.notifyKeepalive('started', account, {
+          attempts: decision.tries,
+          detail: decision.reason,
+          window: win.summary,
+        });
+        await this.logNotificationResult(mailRes, account.access_key_id);
+      }
+      const started = await this.safeStart(account);
+      const startOk = started === 'ok';
+      await this.store.updateEvent(
+        eventId,
+        {
+          attempts: decision.tries,
+          detail: startOk
+            ? `第 ${decision.tries} 次下发开机成功，等待就绪`
+            : `第 ${decision.tries} 次下发开机失败`,
+        },
+        currentTime,
+      );
+      if (startOk) {
+        actions.push(decision.tries > 1 ? `保活启动#${decision.tries}` : '保活启动');
+        await this.store.addLog('info', `执行保活启动（第 ${decision.tries} 次）[${account.access_key_id}]`);
+        await this.store.updateLastKeepAlive(account.id, currentTime);
+        await this.store.updateAccountStatus(account.id, state.traffic, 'Starting', currentTime);
+        state.status = 'Starting';
+      } else {
+        state.apiStatusLog += ` [保活启动失败#${decision.tries}]`;
+        await this.store.addLog('warning', `保活启动失败（第 ${decision.tries} 次）[${account.access_key_id}]`);
+      }
+      if (decision.milestone) {
+        await this.store.addLog('warning', `保活里程碑：已尝试 ${decision.tries} 次 [${account.access_key_id}] ${win.summary}`);
+      }
+      return;
+    }
+
+    if (decision.action === 'giveup') {
+      const tried = open ? open.attempts : decision.tries;
+      if (open) {
+        await this.store.closeEvent(open.id, 'error', `${decision.reason}（共尝试 ${tried} 次）`, currentTime);
+      }
+      actions.push('保活失败');
+      await this.store.addLog('error', `保活失败 [${account.access_key_id}] ${decision.reason}`);
+      const mailRes = await notifier.notifyKeepalive('gaveup', account, {
+        attempts: tried,
+        detail: decision.reason,
+        window: win.summary,
+      });
+      await this.logNotificationResult(mailRes, account.access_key_id);
+    }
+  }
+
+  /** 定时动作后的强制过渡态写回（演练模式跳过假过渡态） */
+  private async applyTransitionStatus(state: AccountRunState): Promise<void> {
+    if (!state.statusTransformed) return;
+    const { account, ctx } = state;
+    if (!ctx.dryRun) {
+      const tempStatus = state.actions.includes('定时启动') ? 'Starting' : 'Stopping';
+      await this.store.updateAccountStatus(
+        account.id,
+        state.traffic,
+        tempStatus,
+        ctx.currentTime,
+        state.stoppedMode,
+        state.publicIp,
+      );
+      state.apiStatusLog += ' -> 强制过渡态';
+    } else {
+      state.apiStatusLog += ' -> 演练跳过假过渡态';
+    }
+  }
+
+  /** 5. 费用缓存预热（每账号每 6 小时最多一次 API 调用，命中缓存则不请求） */
+  private async warmBillingStep(state: AccountRunState): Promise<void> {
+    if (!state.ctx.enableBilling) return;
+    await this.safeGetBillingInfo(state.account, this.month());
+  }
+
+  /** 收尾：拼日志行 + 心跳降频写库（有动作立即记；无动作 5 分钟一条） */
+  private async finishAccountRun(state: AccountRunState): Promise<string> {
+    const { account, ctx, actions } = state;
+    const actionLog = actions.length ? actions.join(', ') : '无动作';
+    const logLine = `[${account.access_key_id}] ${actionLog} | ${state.trafficDesc} | ${state.status} | ${state.apiStatusLog}`;
+    if (actions.length > 0 || ctx.currentTime - ctx.lastHeartbeat >= 300) {
+      await this.store.addLog('heartbeat', logLine);
+    }
+    return logLine;
   }
 
   /** 面板状态卡片 — 只读 D1 缓存，不触发任何阿里云调用
@@ -721,7 +848,7 @@ export class Monitor {
     const threshold = parseInt(settings['traffic_threshold'] || '95', 10) || 95;
     const billingEnabled = settings['enable_billing'] === '1';
     const accounts = await this.store.getAccounts();
-    const billingCycle = shanghaiMonth();
+    const billingCycle = this.month();
 
     // 进行中的事件一次性取出：面板只读缓存，不能按账号逐条查（N+1）
     const openEvents = await this.store.getOpenEvents();
@@ -738,7 +865,7 @@ export class Monitor {
     const threshold = parseInt(settings['traffic_threshold'] || '95', 10) || 95;
     const billingEnabled = settings['enable_billing'] === '1';
     const accounts = await this.store.getAccounts();
-    const billingCycle = shanghaiMonth();
+    const billingCycle = this.month();
 
     const list: any[] = [];
     // data：与面板 get_status 完全一致的结构（兼容直接读 ?action=get_status 的脚本）
@@ -772,7 +899,7 @@ export class Monitor {
       data: panelData,
       accounts: list,
       system_last_run: await this.store.getLastRunTime(),
-      updated_at: fmtTime(Math.floor(Date.now() / 1000)),
+      updated_at: fmtTime(this.nowSeconds()),
     };
   }
 
@@ -859,11 +986,11 @@ export class Monitor {
     if (!raw) return false;
     const target = await this.keys.decryptAccount(raw);
 
-    const currentTime = Math.floor(Date.now() / 1000);
+    const currentTime = this.nowSeconds();
     const traffic = await this.safeGetTraffic(target);
     let info = await this.safeGetInstance(target);
     if (!info) {
-      await new Promise((r) => setTimeout(r, 500));
+      await this.sleep(500);
       info = await this.safeGetInstance(target);
     }
     const settings = await this.store.getAllSettings();
@@ -901,7 +1028,7 @@ export class Monitor {
     const billingEnabled = settings['enable_billing'] === '1';
     if (!billingEnabled) return true;
 
-    const billingCycle = shanghaiMonth();
+    const billingCycle = this.month();
     let billingError: string | null = null;
 
     const balanceCache = await this.store.getBillingCache(id, 'balance', '', 21600);
@@ -961,7 +1088,7 @@ export class Monitor {
       // 保活只会在"开机时段内"拉起实例。若配置了定时开关机且当前不在开机时段，
       // 手动关机不会被保活撤销，应放行
       const inScheduleWindow =
-        account.schedule_enabled == 1 && isTimeInRange(shanghaiTimeStr(), account.start_time, account.stop_time);
+        account.schedule_enabled == 1 && isTimeInRange(this.timeStr(), account.start_time, account.stop_time);
       const keepAliveActive = account.schedule_enabled == 0 || inScheduleWindow;
       if (keepAliveActive) {
         await this.store.addLog('warning', `拒绝手动关机请求 [${account.access_key_id}]: 实例保活功能已开启`);
@@ -979,14 +1106,14 @@ export class Monitor {
         account.id,
         account.traffic_used,
         'Stopping',
-        Math.floor(Date.now() / 1000),
+        this.nowSeconds(),
         stopRes.mode,
         undefined,
       );
       return { success: true, message: `指令发送成功（停机模式: ${stopRes.mode}）` };
     }
     if ((await this.safeStart(account)) === 'ok') {
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = this.nowSeconds();
       await this.store.addLog('info', `手动控制实例 [${account.access_key_id}] 执行: start`);
       // 与定时启动路径一致：写回 Starting + updated_at=now，让下一轮 cron 视为过渡态
       // 高频刷新读数，而不是拿旧的 Stopped 缓存跑保活、再发一遍开机并误报保活失败
@@ -1058,7 +1185,7 @@ export class Monitor {
       }
     }
 
-    costInfo.last_updated = fmtTime(Math.floor(Date.now() / 1000));
+    costInfo.last_updated = fmtTime(this.nowSeconds());
     return costInfo;
   }
 }

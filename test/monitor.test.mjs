@@ -422,3 +422,80 @@ test('C16 真实 runOnce 路径：结束后 pendingLastRun 由 finally 合并写
   assert.equal(monitor.pendingLastRun, null, 'finally 里清空，避免下一轮复用旧值');
   assert.equal(store.calls.filter((c) => c.name === 'updateLastRunTime').length, 0);
 });
+
+test('deps 注入：hourMinute 决定是否整点强制采集（默认走真实时钟）', async () => {
+  const account = makeAccount({ updated_at: 1_800_000_000 });
+  const ctx = makeCtx({ lastHeartbeat: 1_800_000_000 });
+
+  let apiCalls = 0;
+  const clientCached = makeFakeClient({
+    async getTraffic() { apiCalls++; return 3.5; },
+    async getInstance() { apiCalls++; return { status: 'Running', stoppedMode: '', publicIp: '', regionId: '' }; },
+  });
+  const storeCached = makeFakeStore();
+  const cached = new Monitor(storeCached, fakeKeys, clientCached, { hourMinute: () => ({ h: '12', m: '30' }) });
+  const lineCached = await cached.processAccount(account, ctx);
+  assert.equal(apiCalls, 0);
+  assert.match(lineCached, /缓存\(600s\)$/);
+
+  let apiCalls2 = 0;
+  const clientForced = makeFakeClient({
+    async getTraffic() { apiCalls2++; return 3.5; },
+    async getInstance() { apiCalls2++; return { status: 'Running', stoppedMode: '', publicIp: '', regionId: '' }; },
+  });
+  const storeForced = makeFakeStore();
+  const forced = new Monitor(storeForced, fakeKeys, clientForced, { hourMinute: () => ({ h: '12', m: '00' }) });
+  const lineForced = await forced.processAccount(account, ctx);
+  assert.equal(apiCalls2, 2, '整点强制采集：getTraffic + getInstance');
+  assert.match(lineForced, /已更新 \[稳定态\]$/);
+});
+
+test('deps 注入：sleep / client 可选通道（getInstance 失败回查一次，不依赖真实 500ms 等待）', async () => {
+  const account = makeAccount({ updated_at: 0 });
+  const store = makeFakeStore();
+  const slept = [];
+  let instanceCalls = 0;
+  const client = makeFakeClient({
+    async getInstance() {
+      instanceCalls++;
+      if (instanceCalls === 1) throw new Error('blip');
+      return { status: 'Running', stoppedMode: 'StopCharging', publicIp: '9.9.9.9', regionId: 'cn-hangzhou' };
+    },
+  });
+  const monitor = new Monitor(store, fakeKeys, undefined, {
+    client,
+    sleep: async (ms) => { slept.push(ms); },
+  });
+  const line = await monitor.processAccount(account, makeCtx());
+  assert.deepEqual(slept, [500]);
+  assert.equal(instanceCalls, 2);
+  assert.match(line, /Running \| 已更新 \[稳定态\]$/);
+  assert.deepEqual(
+    store.calls.filter((c) => c.name === 'updateAccountStatus').map((c) => c.args.slice(1, 3)),
+    [[3.5, 'Running']],
+    '回查成功后只写一次状态（traffic 3.5 + 回查到的 Running）',
+  );
+});
+
+test('deps 注入：now / randomUUID / timeStr / month / createNotifier 接入 monitor() 与 runOnce', async () => {
+  const store = makeFakeStore({ accounts: [] });
+  let notifierCreated = false;
+  const monitor = new Monitor(store, fakeKeys, makeFakeClient(), {
+    now: () => 1_800_000_555,
+    hourMinute: () => ({ h: '10', m: '30' }),
+    timeStr: () => '10:30',
+    month: () => '2026-01',
+    randomUUID: () => 'fixed-run',
+    createNotifier: () => {
+      notifierCreated = true;
+      return { notifySchedule: async () => true, notifyKeepalive: async () => true, sendTrafficWarning: async () => true };
+    },
+  });
+  const out = await monitor.monitor();
+  assert.equal(out, '');
+  assert.equal(notifierCreated, true);
+  const acq = store.calls.find((c) => c.name === 'acquireMonitorLock');
+  assert.deepEqual(acq.args, [170, 'fixed-run']);
+  const rel = store.calls.find((c) => c.name === 'releaseMonitorLock');
+  assert.deepEqual(rel.args, ['1700000000#fixed-run', 1_800_000_555]);
+});
