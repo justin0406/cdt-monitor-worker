@@ -35,10 +35,13 @@ export function isMasked(value: any): boolean {
   return typeof value === 'string' && value.startsWith(MASK_PREFIX);
 }
 
-const SECURITY_HEADERS: Record<string, string> = {
+export const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'geolocation=(), microphone=(), camera=()',
+  // 面板只在 HTTPS 下提供（会话 Cookie 带 Secure）；HSTS 让浏览器后续直接走 HTTPS
+  'Strict-Transport-Security': 'max-age=31536000',
 };
 
 function json(data: any, status = 200, extraHeaders: Record<string, string> = {}): Response {

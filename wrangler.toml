@@ -8,7 +8,9 @@ directory = "./static"
 binding = "ASSETS"
 html_handling = "none"
 not_found_handling = "single-page-application"
-run_worker_first = true
+# 只让页面入口（含 ?action= API）与 /api/v1/* 进入 Worker；CSS/JS/图标等静态资源直接走
+# Assets，不再每次请求都唤醒 Worker（省 10 万请求/天额度与冷启动延迟）。
+run_worker_first = ["/", "/index.html", "/api/v1/*"]
 
 # D1 数据库 — 不写 database_id 时 wrangler 自动创建/复用同名数据库（auto-provision）
 [[d1_databases]]

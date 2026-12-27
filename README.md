@@ -298,6 +298,8 @@ Workers 免费档每次 invocation 只有 **50 个子请求** 和 **10ms CPU**�
 - **锁 + 最后运行时间**：`releaseMonitorLock(holder, lastRunAt)` 把「条件释放锁」与写 `last_monitor_run` 合并为一次 `db.batch()`，每分钟少一次独立写往返。
 - 免费 D1 写额度 10 万行/天：稳态每分钟固定写 ≈ 锁 1 + 释放/最后运行 2（同一 batch）+ 每账号 2；按此仍建议免费档 ≤2 个账号（与上面的子请求预算一致），更多账号请上 Workers Paid。
 
+**面板与静态资源** — 登录后日志每 30 秒轮询、状态卡片每 60 秒低频轮询（仅 `document.visibilityState === 'visible'` 时请求，首次延迟 5 秒与日志轮询错开，手动刷新与轮询不并发）；图表 `resize` 只挂一个模块级监听，关闭/重开/卸载时移除并 dispose，打开图表用 `Vue.nextTick` 等渲染完成。`wrangler.toml` 的 `run_worker_first = ["/", "/index.html", "/api/v1/*"]` 让 `vue.global.prod.js` / `echarts.min.js` / `tailwind-compiled.css` / `icon.png` 由 Assets 直接返回（不唤醒 Worker、不占 10 万请求/天额度）；`/?action=...` 与 `/api/v1/*` 仍进 Worker。该数组形态已通过 `wrangler deploy --dry-run` 校验，**真实边缘路由行为部署后请实测一次**：登录/刷新（`/?action=get_status`）正常、静态资源 200 且响应头带 HSTS（若 `/?action=` 异常，把 `run_worker_first` 临时改回 `true` 即可回滚）。
+
 **时区** — 所有定时逻辑按 **Asia/Shanghai** 计算（与原版 Docker 一致），与 Worker 运行所在地无关。
 
 ## 常见问题
@@ -336,7 +338,7 @@ npx wrangler d1 execute cdt_monitor --remote --command "DELETE FROM settings WHE
   - **epoch 机制**：库里的 `session_epoch` 计数器，**改口令、点「退出登录」或点「退出其他设备」时 +1**，所有旧 cookie 立即失效——这是无状态运行时里唯一能做「强制下线」的手段（否则只能等 7 天自然过期）。改口令时当前设备会换发一张新 epoch 的 cookie，不会把自己踢出去
   - 首启 `setup` 用 `setup_lock` 原子占位（60 秒陈旧自动过期），并发初始化只放行一个；`clearCookie` 的 `Secure` 属性与 HTTPS 签发时一致
 - **CSRF**：带 Cookie 的写操作必须带自定义头 `X-CDT-CSRF: 1`。跨站表单/图片请求加不了自定义头，带头的跨站 fetch 会先触发预检并被同源策略挡下；前端在每个写请求上统一补这个头
-- 所有写操作只接受 POST；API 响应附带 `nosniff` / `DENY` / `no-referrer` 安全头
+- 所有写操作只接受 POST；Worker 响应与静态资源统一附带 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`（禁用定位/麦克风/摄像头）与 `Strict-Transport-Security: max-age=31536000`（HSTS）
 - 数据存于 Cloudflare D1，**请勿公开面板地址**
 
 ## 与原版的差异
